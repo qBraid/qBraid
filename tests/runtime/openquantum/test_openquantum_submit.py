@@ -92,6 +92,19 @@ def test_device_submit_warns_for_multiple_organizations(provider):
     assert provider.session.create_job.call_args.args[0]["organization_id"] == "org-a"
 
 
+def test_device_submit_warning_truncates_long_organization_list(provider):
+    """The warning names the first eight organizations and counts the rest."""
+    provider.session.get_user_organizations.return_value = [
+        {"id": f"org-{i}", "name": f"Org {i}"} for i in range(10)
+    ]
+    device = provider.get_device("oq-sim")
+    with pytest.warns(UserWarning) as caught:
+        device.submit("OPENQASM 3.0; h q[0];")
+    message = str(caught[0].message)
+    assert "Org 7 (org-7), and 2 more" in message
+    assert "org-8" not in message
+
+
 def test_device_submit_uses_organization_env(monkeypatch, provider):
     """OPENQUANTUM_ORGANIZATION_ID selects the organization without listing them."""
     monkeypatch.setenv("OPENQUANTUM_ORGANIZATION_ID", "  env-org  ")

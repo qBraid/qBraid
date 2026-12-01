@@ -96,6 +96,60 @@ GET_JOB_RESPONSE_FAILED = {
 
 JOB_OUTPUT_RESPONSE = {"00": 50, "11": 50}
 
+# Rows from GET management.openquantum.com/v1/backends/classes, captured 2026-12-01.
+LIVE_CATALOG_ROWS = [
+    {
+        "id": "4f9ffae1-31a4-46d5-962a-5f3f0f5c757c",
+        "short_code": "aqt:ibex-q1",
+        "name": "IBEX Q1",
+        "type": "QPU",
+        "queue_depth": 188,
+        "status": "Online",
+        "accepting_jobs": False,
+        "spark_available": True,
+        "provider_id": "91dd0d6b-6e93-43ad-8cd6-551143aa5c94",
+        "active": True,
+    },
+    {
+        "id": "6290a60a-5997-4289-a96a-c747b788316f",
+        "short_code": "ionq:forte-1",
+        "name": "Forte-1",
+        "type": "QPU",
+        "queue_depth": 2,
+        "status": "Offline",
+        "accepting_jobs": False,
+        "spark_available": True,
+        "provider_id": "23d3ac70-6701-472a-ba6c-a6457e98a91f",
+        "active": True,
+    },
+    {
+        "id": "93ddfc19-ad37-403e-8b03-f4dfe0ec1abb",
+        "short_code": "qr:sim",
+        "name": "Quantum Rings Simulator",
+        "type": "Simulator",
+        "queue_depth": 0,
+        "status": "Online",
+        "accepting_jobs": True,
+        "spark_available": True,
+        "provider_id": "1c157561-6a0c-4a27-a0da-871459c9fca3",
+        "active": True,
+    },
+]
+
+# constraint_data from GET scheduler.openquantum.com/v1/backends/classes/{id} for
+# rigetti:cepheus-1-108q, captured 2026-12-01 (other keys omitted).
+LIVE_RIGETTI_CONSTRAINT_DATA = {
+    "n_qubits": 108,
+    "limits": {
+        "max_shots": 50000,
+        "min_shots": 10,
+        "max_circuits": 1024,
+        "max_qubits_per_job": 107,
+        "min_qubits_per_job": 1,
+    },
+    "version": 1,
+}
+
 
 @pytest.fixture(autouse=True)
 def _clear_openquantum_env(monkeypatch, request):

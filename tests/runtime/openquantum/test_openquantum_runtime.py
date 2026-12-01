@@ -15,6 +15,7 @@
 """
 Unit tests for OpenQuantumProvider class
 """
+import copy
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,10 +33,14 @@ from qbraid.runtime.openquantum import (
     OpenQuantumProvider,
     OpenQuantumSession,
 )
+from qbraid.runtime.openquantum.device import _device_status
+from qbraid.runtime.openquantum.job import _is_count_map
 from tests.runtime.openquantum.conftest import (
     GET_JOB_RESPONSE_COMPLETED,
     GET_JOB_RESPONSE_FAILED,
     JOB_OUTPUT_RESPONSE,
+    LIVE_CATALOG_ROWS,
+    LIVE_RIGETTI_CONSTRAINT_DATA,
     PREPARATION_RESULT_COMPLETED,
 )
 
@@ -116,6 +121,24 @@ def test_device_status_uses_catalog_liveness(provider):
     assert device.status() == DeviceStatus.ONLINE
 
 
+def test_device_status_reads_live_catalog_rows(provider):
+    """Each device finds its own row in a real catalog listing, skipping malformed entries."""
+    expected = {
+        "aqt:ibex-q1": DeviceStatus.UNAVAILABLE,  # Online, but not accepting jobs
+        "ionq:forte-1": DeviceStatus.OFFLINE,
+        "qr:sim": DeviceStatus.ONLINE,
+    }
+    provider.session.get_devices.return_value = [None, *LIVE_CATALOG_ROWS]
+    for row in LIVE_CATALOG_ROWS:
+        device = OpenQuantumDevice(provider._build_profile(row), provider.session)
+        assert device.status() == expected[row["short_code"]]
+
+
+def test_device_status_without_a_row_is_online():
+    """A missing catalog row keeps the pre-liveness default of ONLINE."""
+    assert _device_status(None) == DeviceStatus.ONLINE
+
+
 def test_device_status_falls_back_to_profile_snapshot(provider):
     """A failed catalog lookup uses the status stored when the device was built."""
     profile = provider._build_profile(
@@ -154,6 +177,22 @@ def test_num_qubits_prefers_device_document(provider):
         }
     )
     assert legacy.num_qubits == 32
+
+
+def test_num_qubits_falls_back_to_job_limit(provider):
+    """Without a width field, the per-job qubit limit is used, else the width is unknown."""
+    constraint_data = copy.deepcopy(LIVE_RIGETTI_CONSTRAINT_DATA)
+    del constraint_data["n_qubits"]
+    profile = provider._build_profile(
+        {"short_code": "rigetti:cepheus-1-108q", "type": "QPU", "constraint_data": constraint_data}
+    )
+    assert profile.num_qubits == 107
+
+    del constraint_data["limits"]
+    profile = provider._build_profile(
+        {"short_code": "rigetti:cepheus-1-108q", "type": "QPU", "constraint_data": constraint_data}
+    )
+    assert profile.num_qubits is None
 
 
 def test_get_devices_keeps_schema_without_details_liveness(provider):
@@ -447,6 +486,46 @@ def test_job_result_wrapped_counts(provider):
 
     provider.session.download_job_output.return_value = {"measurement_counts": {"0": 3, "1": 7}}
     assert job.result().data.get_counts() == {"0": 3, "1": 7}
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"data": {"00": 40, "11": 60}},
+        {"data": {"counts": {"00": 40, "11": 60}}},
+        {"results": [{"counts": {"00": 40, "11": 60}}]},
+    ],
+)
+def test_job_result_counts_nested_in_output(provider, output):
+    """Counts under data, data.counts, or results[0].counts are found."""
+    provider.session.get_job.return_value = GET_JOB_RESPONSE_COMPLETED
+    provider.session.download_job_output.return_value = output
+    job = OpenQuantumJob("job_xyz789", session=provider.session)
+    assert job.result().data.get_counts() == {"00": 40, "11": 60}
+
+
+def test_job_result_batch_output(provider):
+    """A list of count maps is kept as one histogram per circuit."""
+    provider.session.get_job.return_value = GET_JOB_RESPONSE_COMPLETED
+    provider.session.download_job_output.return_value = [{"00": 50, "11": 50}, {"0": 3, "1": 7}]
+    job = OpenQuantumJob("job_xyz789", session=provider.session)
+    assert job.result().data.get_counts() == [{"00": 50, "11": 50}, {"0": 3, "1": 7}]
+
+
+def test_job_result_unrecognised_output_is_kept(provider):
+    """An output with no count map is passed through rather than dropped."""
+    output = {"results": [{"status": "done"}], "data": {"shots": "100"}}
+    provider.session.get_job.return_value = GET_JOB_RESPONSE_COMPLETED
+    provider.session.download_job_output.return_value = output
+    job = OpenQuantumJob("job_xyz789", session=provider.session)
+    assert job.result().data.measurement_counts == output
+
+
+def test_count_map_needs_string_keys():
+    """Keys must be bitstrings; values must be numbers but not booleans."""
+    assert _is_count_map({"00": 1, "11": 2.0})
+    assert not _is_count_map({0: 1})
+    assert not _is_count_map({"0": True})
 
 
 def test_job_status_cancel_requested(provider):
