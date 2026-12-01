@@ -81,7 +81,7 @@ def test_openquantum_device_status(provider):
 
 
 def test_device_status_uses_catalog_liveness(provider):
-    """Offline, maintenance, and closed queues are not reported as online."""
+    """Offline, maintenance, reserved, and closed queues are not reported as online."""
     device = provider.get_device("oq-sim")
 
     provider.session.get_devices.return_value = [
@@ -91,6 +91,17 @@ def test_device_status_uses_catalog_liveness(provider):
 
     provider.session.get_devices.return_value = [
         {"short_code": "oq-sim", "status": "Maintenance", "accepting_jobs": False}
+    ]
+    assert device.status() == DeviceStatus.UNAVAILABLE
+
+    # accepting_jobs is true, so only the status itself can make these unavailable.
+    provider.session.get_devices.return_value = [
+        {"short_code": "oq-sim", "status": "Maintenance", "accepting_jobs": True}
+    ]
+    assert device.status() == DeviceStatus.UNAVAILABLE
+
+    provider.session.get_devices.return_value = [
+        {"short_code": "oq-sim", "status": "Reserved", "accepting_jobs": True}
     ]
     assert device.status() == DeviceStatus.UNAVAILABLE
 

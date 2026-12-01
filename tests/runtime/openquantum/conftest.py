@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Shared Open Quantum runtime fixtures."""
+import copy
 from unittest.mock import patch
 
 import pytest
@@ -109,7 +110,9 @@ def mock_session():
     """Fixture for a mocked OpenQuantumSession."""
     with patch("qbraid.runtime.openquantum.provider.OpenQuantumSession") as mock_session_cls:
         session = mock_session_cls.return_value
-        session.get_devices.return_value = DEVICE_DATA["backend_classes"]
+        # get_devices() writes constraint_data and configuration_schema into
+        # these dicts. A copy keeps one test from changing what the next sees.
+        session.get_devices.return_value = copy.deepcopy(DEVICE_DATA["backend_classes"])
 
         # Mock get_backend_class_details to return constraint data
         def mock_get_details(backend_id):
