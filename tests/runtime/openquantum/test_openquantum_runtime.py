@@ -134,6 +134,12 @@ def test_device_status_reads_live_catalog_rows(provider):
         assert device.status() == expected[row["short_code"]]
 
 
+def test_simulator_flag_from_live_catalog_rows(provider):
+    """The catalog spells the type "Simulator", so qr:sim is a simulator and QPUs are not."""
+    flags = {row["short_code"]: provider._build_profile(row).simulator for row in LIVE_CATALOG_ROWS}
+    assert flags == {"aqt:ibex-q1": False, "ionq:forte-1": False, "qr:sim": True}
+
+
 def test_device_status_without_a_row_is_online():
     """A missing catalog row keeps the pre-liveness default of ONLINE."""
     assert _device_status(None) == DeviceStatus.ONLINE
@@ -172,7 +178,7 @@ def test_num_qubits_prefers_device_document(provider):
     legacy = provider._build_profile(
         {
             "short_code": "oq-sim",
-            "type": "SIMULATOR",
+            "type": "Simulator",
             "constraint_data": {"max_qubits": 32},
         }
     )

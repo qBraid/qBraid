@@ -27,7 +27,7 @@ DEVICE_DATA = {
             "id": "c1b9a7a3-4b8f-4b3e-8b3e-4b8f4b3e8b3e",
             "name": "OpenQuantum Simulator",
             "description": "A simulator.",
-            "type": "SIMULATOR",
+            "type": "Simulator",
             "provider_id": "p1",
             "short_code": "oq-sim",
             "constraint_data": {"max_qubits": 32, "min_qubits": 1},
