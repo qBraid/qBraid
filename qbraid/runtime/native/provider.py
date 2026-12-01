@@ -26,16 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import pyqasm
 from qbraid_core.exceptions import AuthError, RequestsApiError
 from qbraid_core.services.runtime import QuantumRuntimeClient, QuantumRuntimeServiceRequestError
-from qbraid_core.services.runtime.schemas import Program, RuntimeDevice
-
-try:
-    from qbraid_core.services.runtime.schemas import is_json_program_type
-except ImportError:  # qbraid-core < 0.6.55, whose Program cannot hold a JSON program type
-
-    def is_json_program_type(_program_format: Any) -> bool:  # type: ignore[misc]
-        """No JSON program types before qbraid-core 0.6.55."""
-        return False
-
+from qbraid_core.services.runtime.schemas import Program, RuntimeDevice, is_json_program_type
 
 from qbraid._caching import cached_method
 from qbraid._logging import logger
