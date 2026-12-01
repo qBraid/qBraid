@@ -133,9 +133,11 @@ class OpenQuantumDevice(QuantumDevice):
     def _resolve_organization_id(self, organization_id: Optional[str]) -> str:
         """Pick the billing organization.
 
-        An explicit id wins, then ``OPENQUANTUM_ORGANIZATION_ID``. With one
-        organization, that organization is used. With several, the first
-        owned organization is used and a warning names the choice.
+        An explicit id wins, then ``OPENQUANTUM_ORGANIZATION_ID``. Otherwise
+        the account's organizations are used. The API returns that list with
+        owned organizations first, so the first one always belongs to the
+        user. With one organization, that organization is used. With several,
+        that first organization is used and a warning names the choice.
         """
         if organization_id:
             return organization_id
