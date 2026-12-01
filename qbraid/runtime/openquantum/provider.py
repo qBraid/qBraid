@@ -299,7 +299,7 @@ class OpenQuantumProvider(QuantumProvider):
 
         return TargetProfile(
             device_id=device_id,
-            simulator=data.get("type") == "SIMULATOR",
+            simulator=str(data.get("type", "")).upper() == "SIMULATOR",
             experiment_type=ExperimentType.GATE_MODEL,
             num_qubits=_num_qubits(constraint_data),
             constraint_data=constraint_data,
