@@ -25,6 +25,8 @@ import sys
 
 import pytest
 
+from qbraid.programs import QPROGRAM_REGISTRY, unregister_program_type
+
 from .fixtures import bell_circuit as bell_circuit
 from .fixtures import bell_unitary as bell_unitary
 from .fixtures import packages_bell as packages_bell
@@ -83,3 +85,12 @@ def pytest_collection_modifyitems(config, items):
 def disable_cache_for_tests(monkeypatch):
     """Disable caching for all tests."""
     monkeypatch.setenv("DISABLE_CACHE", "1")
+
+
+@pytest.fixture(autouse=True)
+def unregister_new_program_types():
+    """Unregister program types added during a test, so they don't leak into later tests."""
+    before = set(QPROGRAM_REGISTRY)
+    yield
+    for alias in set(QPROGRAM_REGISTRY) - before:
+        unregister_program_type(alias, raise_error=False)
