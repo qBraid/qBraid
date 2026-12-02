@@ -112,15 +112,17 @@ class QbraidJob(QuantumJob):
 
         Reveals the physical qubits selected and the logical-to-physical mapping
         chosen by the vendor's compiler — information not recoverable from
-        measurement counts. ``format`` is ``"qasm3"`` for IQM and ``"quil"`` for
-        Rigetti.
+        measurement counts. ``format`` is ``"qasm3"`` for IQM, ``"quil"`` for
+        Rigetti and ``"ionq.circuit.v0"`` for IonQ, simulator included. For IonQ,
+        ``data`` is the native-gate circuit as a JSON dict. Quantinuum jobs return
+        a compiled program too.
 
         A batch job compiles one program per circuit, so this returns a list
         positionally aligned with the circuits, matching :meth:`program`.
 
         Returns ``None`` when the job has no compiled program: the device does
-        not report one (simulators), the job has not completed, or it predates
-        compiled-program capture. Other request failures propagate.
+        not report one, the job has not completed, or it predates compiled-program
+        capture. Other request failures propagate.
 
         The result is cached once found, since a compiled program never changes.
         Absence is not cached — a job polled before it completed will pick one up
