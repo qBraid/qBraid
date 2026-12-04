@@ -124,16 +124,16 @@ class OQCDevice(QuantumDevice):
         devices = self._client.get_qpus()
         device: dict | None = next((d for d in devices if d["id"] == self.id), None)
         if not device:
-            # get_qpus() drops deactivated QPUs, but the raw admin list keeps them.
-            get = self._client._get  # pylint: disable=protected-access
-            response = get("/admin/qpu?per_page=1000")
-            all_qpus: list[dict] = response.json()["items"]
-            record = next((d for d in all_qpus if d["id"] == self.id), None)
-            if record is None:
+            # get_qpus() keeps only the active QPUs from this admin list.
+            try:
+                response = self._client._get("/admin/qpu?per_page=1000")
+                device = next((d for d in response.json()["items"] if d["id"] == self.id), None)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                logger.info("Could not read the OQC admin QPU list for %s: %r", self.id, err)
+            if device is None:
                 raise ResourceNotFoundError(f"Device '{self.id}' not found.")
-            if not record.get("active", True):
+            if not device["active"]:
                 return DeviceStatus.OFFLINE
-            device = record
 
         status: str = device.get("status", "")
         if status and status.upper() == "INACTIVE":

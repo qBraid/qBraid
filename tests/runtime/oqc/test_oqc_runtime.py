@@ -32,6 +32,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from requests import ConnectionError as RequestsConnectionError
+from requests import JSONDecodeError as RequestsJSONDecodeError
 from requests import ReadTimeout
 
 try:
@@ -550,6 +551,80 @@ def test_deactivated_qpu_missing_from_get_qpus_is_offline(lucy_sim_data, toshiko
         provider = OQCProvider(token="fake_token")
         device = OQCDevice(profile=provider._build_profile(deactivated), client=provider.client)
         assert device.status() == DeviceStatus.OFFLINE
+        mock_client.return_value._get.assert_called_once_with("/admin/qpu?per_page=1000")
+
+
+def test_active_qpu_missing_from_get_qpus_goes_through_the_health_checks(
+    lucy_sim_data, toshiko_data
+):
+    """An active QPU found only in the admin list is not assumed offline."""
+    with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
+        mock_client.return_value = Mock(spec=OQCClient)
+        mock_client.return_value.get_qpus.return_value = [lucy_sim_data]
+        mock_client.return_value._get.return_value.json.return_value = {
+            "items": [lucy_sim_data, toshiko_data]
+        }
+        mock_client.return_value.get_system_status.return_value = copy.deepcopy(
+            TOSHIKO_SYSTEM_STATUS
+        )
+        provider = OQCProvider(token="fake_token")
+        device = OQCDevice(profile=provider._build_profile(toshiko_data), client=provider.client)
+
+        assert device.status() == DeviceStatus.ONLINE
+        mock_client.return_value._get.assert_called_once_with("/admin/qpu?per_page=1000")
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    # Built in the test, since qcaas_client may not be installed when this module is collected.
+    [
+        lambda: ServerException("Forbidden", 403),
+        lambda: ConnectionFailureException(503),
+        lambda: ReadTimeout("Read timed out."),
+    ],
+    ids=["http-error", "retryable-5xx", "timeout"],
+)
+@patch("qbraid.runtime.oqc.device.logger")
+def test_admin_list_error_still_raises_not_found(
+    mock_logger, make_error, lucy_sim_data, toshiko_data
+):
+    """If the admin list request fails, status() raises ResourceNotFoundError as before."""
+    with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
+        mock_client.return_value = Mock(spec=OQCClient)
+        mock_client.return_value.get_qpus.return_value = [lucy_sim_data]
+        mock_client.return_value._get.side_effect = make_error()
+        provider = OQCProvider(token="fake_token")
+        device = OQCDevice(profile=provider._build_profile(toshiko_data), client=provider.client)
+
+        with pytest.raises(ResourceNotFoundError):
+            device.status()
+        mock_logger.info.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        RequestsJSONDecodeError("Expecting value", "<html>Bad Gateway</html>", 0),
+        {"message": "Internal Server Error"},
+    ],
+    ids=["not-json", "no-items"],
+)
+@patch("qbraid.runtime.oqc.device.logger")
+def test_unreadable_admin_list_still_raises_not_found(
+    mock_logger, payload, lucy_sim_data, toshiko_data
+):
+    """If the admin list body cannot be read, status() raises ResourceNotFoundError as before."""
+    with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
+        mock_client.return_value = Mock(spec=OQCClient)
+        mock_client.return_value.get_qpus.return_value = [lucy_sim_data]
+        # A list side_effect raises an exception item and returns any other item.
+        mock_client.return_value._get.return_value.json.side_effect = [payload]
+        provider = OQCProvider(token="fake_token")
+        device = OQCDevice(profile=provider._build_profile(toshiko_data), client=provider.client)
+
+        with pytest.raises(ResourceNotFoundError):
+            device.status()
+        mock_logger.info.assert_called_once()
 
 
 def test_windowed_device_is_online_while_its_next_window_is_in_the_future(
