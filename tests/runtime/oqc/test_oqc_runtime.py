@@ -574,6 +574,20 @@ def test_active_qpu_missing_from_get_qpus_goes_through_the_health_checks(
         mock_client.return_value._get.assert_called_once_with("/admin/qpu?per_page=1000")
 
 
+def test_read_only_qpu_is_offline_while_its_health_checks_pass(lucy_sim_data, toshiko_data):
+    """Reproduces #1587: in maintenance Toshiko is READ_ONLY and passes every health check."""
+    toshiko_data["status"] = "READ_ONLY"
+    with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
+        mock_client.return_value = Mock(spec=OQCClient)
+        mock_client.return_value.get_qpus.return_value = [lucy_sim_data, toshiko_data]
+        mock_client.return_value.get_system_status.return_value = copy.deepcopy(
+            TOSHIKO_SYSTEM_STATUS
+        )
+        device = OQCProvider(token="fake_token").get_device(toshiko_data["id"])
+
+        assert device.status() == DeviceStatus.OFFLINE
+
+
 @pytest.mark.parametrize(
     "make_error",
     # Built in the test, since qcaas_client may not be installed when this module is collected.

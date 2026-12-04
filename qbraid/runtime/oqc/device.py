@@ -111,7 +111,8 @@ class OQCDevice(QuantumDevice):
         APIs report only the next window, never the one that is open (see
         :meth:`get_next_window`).
 
-        OFFLINE when OQC has deactivated the device and no longer returns it from ``get_qpus()``.
+        OFFLINE when OQC has deactivated the device or lists it with a status other than
+        ``ACTIVE``, such as ``READ_ONLY`` during maintenance.
 
         Raises:
             ResourceNotFoundError: If OQC does not list the device.
@@ -136,7 +137,7 @@ class OQCDevice(QuantumDevice):
                 return DeviceStatus.OFFLINE
 
         status: str = device.get("status", "")
-        if status and status.upper() == "INACTIVE":
+        if status and status.upper() != "ACTIVE":
             return DeviceStatus.OFFLINE
 
         try:
