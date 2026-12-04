@@ -548,9 +548,7 @@ def test_deactivated_qpu_missing_from_get_qpus_is_offline(lucy_sim_data, toshiko
             "items": [lucy_sim_data, deactivated]
         }
         provider = OQCProvider(token="fake_token")
-        device = OQCDevice(
-            profile=provider._build_profile(deactivated), client=provider.client
-        )
+        device = OQCDevice(profile=provider._build_profile(deactivated), client=provider.client)
         assert device.status() == DeviceStatus.OFFLINE
 
 
