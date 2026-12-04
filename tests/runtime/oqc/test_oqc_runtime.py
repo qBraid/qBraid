@@ -538,6 +538,22 @@ def test_oqc_provider_get_device_status_offline(lucy_sim_data, toshiko_data):
         assert test_device.status() == DeviceStatus.OFFLINE
 
 
+def test_deactivated_qpu_missing_from_get_qpus_is_offline(lucy_sim_data, toshiko_data):
+    """get_qpus() drops a QPU with active false, so status() reads the raw admin list."""
+    deactivated = {**toshiko_data, "active": False, "status": "READ_ONLY"}
+    with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
+        mock_client.return_value = Mock(spec=OQCClient)
+        mock_client.return_value.get_qpus.return_value = [lucy_sim_data]
+        mock_client.return_value._get.return_value.json.return_value = {
+            "items": [lucy_sim_data, deactivated]
+        }
+        provider = OQCProvider(token="fake_token")
+        device = OQCDevice(
+            profile=provider._build_profile(deactivated), client=provider.client
+        )
+        assert device.status() == DeviceStatus.OFFLINE
+
+
 def test_windowed_device_is_online_while_its_next_window_is_in_the_future(
     lucy_sim_data, toshiko_data
 ):
@@ -653,6 +669,9 @@ def test_oqc_device_status_raises(lucy_sim_data, toshiko_data):
     with patch("qbraid.runtime.oqc.provider.OQCClient") as mock_client:
         mock_client.return_value = Mock(spec=OQCClient)
         mock_client.return_value.get_qpus.return_value = [lucy_sim_data, toshiko_data]
+        mock_client.return_value._get.return_value.json.return_value = {
+            "items": [lucy_sim_data, toshiko_data]
+        }
 
         provider = OQCProvider(token="fake_token")
         fake_profile = TargetProfile(

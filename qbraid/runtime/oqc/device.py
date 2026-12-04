@@ -111,6 +111,8 @@ class OQCDevice(QuantumDevice):
         APIs report only the next window, never the one that is open (see
         :meth:`get_next_window`).
 
+        OFFLINE when OQC has deactivated the device and no longer returns it from ``get_qpus()``.
+
         Raises:
             ResourceNotFoundError: If OQC does not list the device.
         """
@@ -122,7 +124,16 @@ class OQCDevice(QuantumDevice):
         devices = self._client.get_qpus()
         device: dict | None = next((d for d in devices if d["id"] == self.id), None)
         if not device:
-            raise ResourceNotFoundError(f"Device '{self.id}' not found.")
+            # get_qpus() drops deactivated QPUs, but the raw admin list keeps them.
+            get = self._client._get  # pylint: disable=protected-access
+            response = get("/admin/qpu?per_page=1000")
+            all_qpus: list[dict] = response.json()["items"]
+            record = next((d for d in all_qpus if d["id"] == self.id), None)
+            if record is None:
+                raise ResourceNotFoundError(f"Device '{self.id}' not found.")
+            if not record.get("active", True):
+                return DeviceStatus.OFFLINE
+            device = record
 
         status: str = device.get("status", "")
         if status and status.upper() == "INACTIVE":
