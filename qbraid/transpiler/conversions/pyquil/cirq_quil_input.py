@@ -183,6 +183,33 @@ def pswap(phi: float) -> MatrixGate:
     return MatrixGate(pswap_matrix)
 
 
+def u(theta: float, phi: float, lam: float) -> MatrixGate:
+    """Returns a Cirq MatrixGate for pyQuil's U gate.
+
+    pyQuil's ``U(theta, phi, lambda)`` is ``P(phi) RY(theta) P(lambda)`` with ``P`` the phase
+    gate, so unlike an ``Rz Ry Rz`` product it carries a global phase of
+    ``exp(i (phi + lambda) / 2)``. The matrix is built exactly, which keeps ``CONTROLLED U``
+    correct.
+
+    Args:
+        theta: Rotation angle (in radians).
+        phi: Phase angle applied after the rotation (in radians).
+        lam: Phase angle applied before the rotation (in radians).
+
+    Returns:
+        A MatrixGate equivalent to a U gate of given angles.
+    """
+    cos, sin = np.cos(theta / 2), np.sin(theta / 2)
+    matrix = np.array(
+        [
+            [cos, -np.exp(1j * lam) * sin],
+            [np.exp(1j * phi) * sin, np.exp(1j * (phi + lam)) * cos],
+        ],
+        dtype=complex,
+    )
+    return MatrixGate(matrix)
+
+
 def xy(param: float) -> ISwapPowGate:
     """Returns an ISWAP-family gate as a Cirq ISwapPowGate with exponent
     determined by the input param. The angle parameter of pyQuil's XY gate
@@ -266,6 +293,7 @@ SUPPORTED_GATES: dict[str, Union[Gate, Callable[..., Gate]]] = {
     "S": S,
     "SWAP": SWAP,
     "T": T,
+    "U": u,
     "X": X,
     "Y": Y,
     "Z": Z,

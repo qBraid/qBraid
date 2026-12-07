@@ -39,6 +39,7 @@ try:
         quil_sin,
         quil_sqrt,
     )
+    from pyquil.simulation.tools import program_unitary
 
     from qbraid.interface import circuits_allclose
     from qbraid.transpiler.conversions.cirq import cirq_to_pyquil, cirq_to_qasm2
@@ -71,6 +72,15 @@ def test_to_from_pyquil():
     p_cirq = pyquil_to_cirq(p)
     p_test = cirq_to_pyquil(p_cirq)
     assert p.out() == p_test.out()
+
+
+def test_pyquil_to_cirq_converts_the_u_gate():
+    """The direct pyquil -> cirq edge accepts Quil's U gate (qBraid#1550)."""
+    quil = "U(0.1, 0.2, 0.3) 0"
+    circuit = pyquil_to_cirq(Program(quil))
+    assert np.allclose(
+        circuit.unitary(qubit_order=LineQubit.range(1)), program_unitary(Program(quil), 1)
+    )
 
 
 def test_to_from_pyquil_parameterized():
