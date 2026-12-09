@@ -269,3 +269,18 @@ def test_u_gate_acts_on_the_named_qubit():
         circuit.unitary(qubit_order=LineQubit.range(2)[::-1]),
         program_unitary(Program("H 0\nU(0.1, 0.2, 0.3) 1"), n_qubits=2),
     )
+
+
+@pytest.mark.parametrize(
+    "quil",
+    [
+        "DAGGER U(0.1, 0.2, 0.3) 0",
+        "CONTROLLED U(0.1, 0.2, 0.3) 1 0",
+        "DAGGER H 0",
+        "CONTROLLED X 1 0",
+    ],
+)
+def test_gate_modifiers_raise(quil):
+    """A gate with a Quil modifier raises instead of converting to the unmodified gate."""
+    with pytest.raises(UnsupportedQuilInstruction, match="modifier"):
+        circuit_from_quil(quil)

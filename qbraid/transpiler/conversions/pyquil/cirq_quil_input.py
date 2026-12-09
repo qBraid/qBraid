@@ -188,8 +188,7 @@ def u(theta: float, phi: float, lam: float) -> MatrixGate:
 
     pyQuil's ``U(theta, phi, lambda)`` is ``P(phi) RY(theta) P(lambda)`` with ``P`` the phase
     gate, so unlike an ``Rz Ry Rz`` product it carries a global phase of
-    ``exp(i (phi + lambda) / 2)``. The matrix is built exactly, which keeps ``CONTROLLED U``
-    correct.
+    ``exp(i (phi + lambda) / 2)``. The matrix is built exactly, global phase included.
 
     Args:
         theta: Rotation angle (in radians).
@@ -519,6 +518,12 @@ def circuit_from_quil(quil: str) -> Circuit:
             line_qubits = list(LineQubit(q.index) for q in inst.qubits)
             if quil_gate_name not in defined_gates:
                 raise UndefinedQuilGate(f"Quil gate {quil_gate_name} not supported in Cirq.")
+            # Converting without the modifiers would return a different gate.
+            if inst.modifiers:
+                raise UnsupportedQuilInstruction(
+                    f"Quil gate modifier(s) {' '.join(inst.modifiers)} on {quil_gate_name} "
+                    f"not currently supported in Cirq."
+                )
             cirq_gate_fn = defined_gates[quil_gate_name]
             if quil_gate_params:
                 cirq_params = [_quil_param_to_sympy(p, declared_sizes) for p in quil_gate_params]
