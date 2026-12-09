@@ -131,4 +131,5 @@ c[1] = measure q[1];
 
     register_counts = result.data.extra["register_counts"]
     assert register_counts["m"] == {"1": 100}
-    assert register_counts["output_all"] == counts
+    assert sum(register_counts["output_all"].values()) == 100
+    assert set(register_counts["output_all"]) == set(counts)

@@ -21,6 +21,7 @@ Unit tests for submitting OpenQASM 3 programs to IonQ as ``ionq.qasm3.v1`` jobs.
 
 import json
 import logging
+import math
 import re
 import warnings
 from unittest.mock import Mock
@@ -31,7 +32,7 @@ from qbraid.programs.gate_model.ionq import GateSet
 from qbraid.runtime.exceptions import ProgramValidationError
 from qbraid.runtime.ionq import IonQDevice, IonQJob, IonQProvider, IonQSession
 from qbraid.runtime.ionq import qasm3 as ionq_qasm3
-from qbraid.runtime.ionq.qasm3 import _normalize_angles, find_unsupported, to_ionq_qasm3
+from qbraid.runtime.ionq.qasm3 import find_unsupported, to_ionq_qasm3
 from qbraid.transpiler import ProgramConversionError
 
 SIMULATOR_DATA = {
@@ -184,6 +185,46 @@ def test_run_qasm3_rewrites_program_ionq_cannot_run(device, session, statement, 
     assert not find_unsupported(data)
 
 
+@pytest.mark.parametrize(
+    "statement, expected",
+    [
+        ("bit[2] c = measure q;", ["c[0] = measure q[0];", "c[1] = measure q[1];"]),
+        ("bit[2] c; c[1:1] = measure q[0];", ["c[1] = measure q[0];"]),
+        ("bit[2] c; c[0:1] = measure q[0:1];", ["c[0] = measure q[0];", "c[1] = measure q[1];"]),
+        (
+            "bit[2] c; c[{1,0}] = measure q[{0,1}];",
+            ["c[1] = measure q[0];", "c[0] = measure q[1];"],
+        ),
+        ("reset q[0:1];", ["reset q[0];", "reset q[1];"]),
+    ],
+)
+def test_run_qasm3_expands_register_operands(device, session, statement, expected):
+    """Each selected qubit is measured or reset in the original operand order."""
+    program = f"OPENQASM 3.0; qubit[2] q; {statement}"
+
+    with pytest.warns(UserWarning, match="whole-register"):
+        device.run(program, shots=10, submit_as="qasm3")
+
+    assert _sent_jobs(session)[0]["input"]["data"].splitlines()[-len(expected) :] == expected
+
+
+def test_physical_qubits_are_single_operands():
+    """A physical qubit already addresses a single wire."""
+    assert not find_unsupported("OPENQASM 3.0; bit[1] c; c[0] = measure $0; reset $1;")
+
+
+@pytest.mark.parametrize("angle, value", [("pi+1", math.pi + 1), ("-(pi-1)/2", -(math.pi - 1) / 2)])
+def test_run_qasm3_folds_binary_angle_arithmetic(device, session, angle, value):
+    """IonQ accepts unary minus but requires sums and differences to be folded."""
+    program = f'OPENQASM 3.0; include "stdgates.inc"; qubit[1] q; rz({angle}) q[0];'
+
+    with pytest.warns(UserWarning, match="in gate argument"):
+        device.run(program, shots=10, submit_as="qasm3")
+
+    data = _sent_jobs(session)[0]["input"]["data"]
+    assert f"rz({value}) q[0];" in data
+
+
 def test_run_qasm3_rewrites_ctrl2_inside_gate_definition(device, session):
     """ctrl(2) @ x inside a gate body is rewritten too."""
     program = (
@@ -210,21 +251,21 @@ def test_run_qasm3_refuses_rewrite_with_transpile_off(device, session):
     session.create_job.assert_not_called()
 
 
-def test_run_qasm3_raises_when_rewrite_fails(device, session):
+@pytest.mark.parametrize("as_batch", [False, True])
+def test_run_qasm3_raises_when_rewrite_fails(device, session, as_batch):
     """A program pyqasm cannot rewrite raises before submit, instead of being sent."""
     program = "OPENQASM 3.0;\nqubit[1] q;\nbit[1] c;\nfoo q[0];\nc[0] = measure q[0];\n"
 
     with pytest.warns(UserWarning, match="gate 'foo'"):
         with pytest.raises(ProgramConversionError, match="IonQ supports"):
-            device.run(program, shots=10, submit_as="qasm3")
+            device.run([MCM_PROGRAM, program] if as_batch else program, shots=10, submit_as="qasm3")
     session.create_job.assert_not_called()
 
 
 def _assert_ionq_ready(data: str) -> None:
-    """Assert IonQ runs ``data`` as written: supported gates only and no negative angles."""
+    """Assert IonQ runs ``data`` as written: supported gates and single-qubit measurements."""
     assert not find_unsupported(data)
     assert "ctrl" not in data
-    assert not re.search(r"\(\s*-", data), "negative gate argument"
     assert "measure q;" not in data
 
 
@@ -278,7 +319,7 @@ def test_ccx_rewrite_is_exact():
 
 
 def test_rewrite_keeps_rotation_unitaries_up_to_phase():
-    """Angles are written in [0, 2π), which changes only the global phase."""
+    """Rewriting a circuit with negative rotations preserves its unitary."""
     qiskit = pytest.importorskip("qiskit")
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.quantum_info import Operator  # pylint: disable=import-outside-toplevel
@@ -288,7 +329,6 @@ def test_rewrite_keeps_rotation_unitaries_up_to_phase():
         "rx(-0.3) q[0];\nry(-7.0) q[1];\nrz(-1.2) q[0];\np(-0.4) q[1];\ncx q[0], q[1];\n"
     )
     rewritten = to_ionq_qasm3(program)
-    assert not re.search(r"\(\s*-", rewritten)
     assert Operator(qiskit.qasm3.loads(rewritten)).equiv(Operator(qiskit.qasm3.loads(program)))
 
 
@@ -299,6 +339,19 @@ def test_run_qasm3_batch_makes_one_job_per_program(device, session):
     assert [job.id for job in jobs] == ["job-0", "job-1"]
     assert [sent["type"] for sent in _sent_jobs(session)] == ["ionq.qasm3.v1"] * 2
     session.get_device.assert_called_once()
+
+
+def test_run_qasm3_logs_submitted_jobs_on_batch_failure(device, session, caplog):
+    """Callers can recover earlier jobs if a later submission fails."""
+    error = ConnectionError("quota exceeded")
+    session.create_job.side_effect = [{"id": "job-a"}, {"id": "job-b"}, error]
+
+    with pytest.raises(ConnectionError) as caught:
+        device.run([MCM_PROGRAM] * 4, shots=10, submit_as="qasm3")
+
+    assert caught.value is error
+    assert "IonQ jobs submitted before batch failure: job-a, job-b" in caplog.text
+    assert session.create_job.call_count == 3
 
 
 def test_run_default_still_sends_json_circuit(device, session):
@@ -483,6 +536,7 @@ def test_circuit_job_makes_no_artifact_request():
         ("ctrl @ h q[0], q[1];", "'ctrl @ h'"),
         ("ctrl(n) @ x q[0], q[1];", "'ctrl(...) @ x'"),
         ("measure q[0];", "measurement without a target bit"),
+        ("gphase(pi+1);", "binary '+' in gate argument"),
     ],
 )
 def test_find_unsupported_names_each_construct(statement, problem):
@@ -497,11 +551,12 @@ def test_find_unsupported_passes_unparseable_program_through():
     assert not find_unsupported("OPENQASM 3.0;\nqubit[2 q;\n")
 
 
-def test_normalize_angles_edge_cases():
-    """Symbolic angles are left alone, and an angle of exactly -0.0 or 2π becomes 0."""
-    program = "rz(pi) q[0];\nrx(-2e-17) q[0];\nry(6.283185307179586) q[0];\n"
+@pytest.mark.parametrize("angle", ["0.00001", "-0.00001", "0.000000000000000002"])
+def test_rewrite_preserves_small_decimal_angles(angle):
+    """A rewritten angle retains its sign and magnitude in decimal notation."""
+    program = f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nrx({angle}) q[0];\n'
 
-    assert _normalize_angles(program) == "rz(pi) q[0];\nrx(0.0) q[0];\nry(0.0) q[0];\n"
+    assert f"rx({angle}) q[0];" in to_ionq_qasm3(program)
 
 
 def test_rewrite_rebases_gates_left_after_unroll(monkeypatch):
@@ -517,7 +572,7 @@ def test_rewrite_rebases_gates_left_after_unroll(monkeypatch):
 
 def test_rewrite_raises_when_output_is_still_unsupported(monkeypatch):
     """The rewritten program is checked again, and a leftover construct raises."""
-    monkeypatch.setattr(ionq_qasm3, "_normalize_angles", lambda qasm: qasm + "U(0, 0, 0) q[0];\n")
+    monkeypatch.setattr(ionq_qasm3, "_expand_ccx", lambda qasm: qasm + "U(0, 0, 0) q[0];\n")
     program = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nh q[0];\n'
 
     with pytest.raises(ProgramConversionError, match="Still unsupported: gate 'U'"):

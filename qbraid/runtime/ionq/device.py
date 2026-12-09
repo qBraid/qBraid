@@ -316,7 +316,8 @@ class IonQDevice(QuantumDevice):
                 incorrectly, such as ``ccx``, ``ctrl(2) @``, ``c = measure q;`` or a ``for``
                 loop. Then it is rewritten into gates IonQ supports, with a warning. Other
                 programs are converted to OpenQASM 3 and rewritten the same way. Each
-                program becomes its own job. ``job.result().data.get_counts()`` reports the
+                program becomes its own job. If a batch submission fails, the error log lists
+                the IDs of jobs already submitted. ``job.result().data.get_counts()`` reports the
                 final readout of every qubit, and ``result.data.extra["register_counts"]``
                 and ``["register_memory"]`` hold each classical register.
 
@@ -341,7 +342,17 @@ class IonQDevice(QuantumDevice):
             self._warn_ignored_qiskit_ionq_options(gateset, ionq_compiler_synthesis)
             with self._status_checked_once():
                 programs = [self._to_openqasm3(program) for program in run_input]
-            jobs = [self.submit(program, *args, **kwargs) for program in programs]
+            jobs = []
+            try:
+                for program in programs:
+                    jobs.append(self.submit(program, *args, **kwargs))
+            except Exception:
+                if jobs:
+                    logger.error(
+                        "IonQ jobs submitted before batch failure: %s",
+                        ", ".join(job.id for job in jobs),
+                    )
+                raise
             return jobs[0] if is_single_input else jobs
 
         if (

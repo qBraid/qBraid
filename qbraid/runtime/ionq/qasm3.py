@@ -21,8 +21,8 @@ IonQ accepts a subset of OpenQASM 3. See https://docs.ionq.com/api-reference/v0.
 
 from __future__ import annotations
 
-import math
 import re
+from decimal import Decimal
 
 import openqasm3
 import pyqasm
@@ -76,10 +76,25 @@ _CCX_DECOMPOSITION = (
     "t {b}; t {c}; h {c}; cx {a}, {b}; t {a}; tdg {b}; cx {a}, {b};"
 )
 _CCX_LINE = re.compile(r"^(\s*)ccx\s+([^,;]+),\s*([^,;]+),\s*([^,;]+);[ \t]*$", re.MULTILINE)
-_ROTATION_LINE = re.compile(r"^(\s*)(rx|ry|rz|p)\(([^()]*)\)(\s+[^;]+;)[ \t]*$", re.MULTILINE)
+# pyqasm serializes unrolled rotation angles as floating-point literals.
+_EXPONENT_ANGLE = re.compile(
+    r"^([ \t]*(?:rx|ry|rz|p|xphase|yphase|gphase)\()(-?\d+(?:\.\d+)?[eE][+-]?\d+)(?=\))",
+    re.MULTILINE,
+)
 
 
-class _UnsupportedFinder(QASMVisitor[None]):
+def _is_single_operand(operand: ast.Identifier | ast.IndexedIdentifier) -> bool:
+    if isinstance(operand, ast.Identifier):
+        return operand.name.startswith("$")
+    return (
+        len(operand.indices) == 1
+        and isinstance(index := operand.indices[0], list)
+        and len(index) == 1
+        and isinstance(index[0], ast.Expression)
+    )
+
+
+class _UnsupportedFinder(QASMVisitor[bool]):
     """Collects the constructs in a program that IonQ rejects or runs incorrectly."""
 
     def __init__(self) -> None:
@@ -97,6 +112,8 @@ class _UnsupportedFinder(QASMVisitor[None]):
 
     def visit_QuantumGate(self, node: ast.QuantumGate) -> None:
         """Check a gate call and its modifiers."""
+        for argument in node.arguments:
+            self.visit(argument, True)
         name = node.name.name
         if node.modifiers:
             if len(node.modifiers) > 1:
@@ -120,16 +137,35 @@ class _UnsupportedFinder(QASMVisitor[None]):
         if name not in IONQ_QASM3_GATES and name not in self.defined_gates:
             self._add(f"gate '{name}'")
 
+    def visit_QuantumPhase(self, node: ast.QuantumPhase) -> None:
+        """Check the angle of a gphase instruction."""
+        self.visit(node.argument, True)
+
+    def visit_BinaryExpression(
+        self, node: ast.BinaryExpression, gate_argument: bool = False
+    ) -> None:
+        """IonQ permits unary minus in angles, but rejects binary addition and subtraction."""
+        if gate_argument:
+            if node.op.name in {"+", "-"}:
+                self._add(f"binary '{node.op.name}' in gate argument")
+            self.generic_visit(node, gate_argument)
+
+    def visit_QuantumMeasurement(self, node: ast.QuantumMeasurement) -> None:
+        """Check the source in both measurement statements and declaration initializers."""
+        if not _is_single_operand(node.qubit):
+            self._add("whole-register measurement")
+
     def visit_QuantumMeasurementStatement(self, node: ast.QuantumMeasurementStatement) -> None:
         """Check that a measurement reads one qubit into one bit."""
-        if not isinstance(node.measure.qubit, ast.IndexedIdentifier):
-            self._add("whole-register measurement")
-        elif node.target is None:
+        self.visit(node.measure)
+        if node.target is None:
             self._add("measurement without a target bit")
+        elif not _is_single_operand(node.target):
+            self._add("whole-register measurement")
 
     def visit_QuantumReset(self, node: ast.QuantumReset) -> None:
         """Check that a reset acts on one qubit."""
-        if not isinstance(node.qubits, ast.IndexedIdentifier):
+        if not _is_single_operand(node.qubits):
             self._add("whole-register reset")
 
     def visit_ForInLoop(self, _node: ast.ForInLoop) -> None:
@@ -142,7 +178,8 @@ def find_unsupported(qasm: str) -> list[str]:
 
     Covers gates IonQ does not support (unless the program defines them), gate modifiers
     other than ``ctrl @`` with one control on a gate that allows it, whole-register
-    measurements and resets, measurements without a target bit, and ``for`` loops.
+    measurements and resets, measurements without a target bit, binary addition and
+    subtraction in gate arguments, and ``for`` loops.
 
     Args:
         qasm: An OpenQASM 3 program.
@@ -173,29 +210,6 @@ def _expand_ccx(qasm: str) -> str:
     return _CCX_LINE.sub(expand, qasm)
 
 
-def _normalize_angles(qasm: str) -> str:
-    """Write each ``rx``, ``ry``, ``rz`` and ``p`` angle as a value in [0, 2π).
-
-    IonQ documents that gate arguments may not contain ``+`` or ``-``. For these
-    uncontrolled gates a shift by 2π changes at most the global phase.
-    """
-
-    def normalize(match: re.Match) -> str:
-        indent, gate, angle, rest = match.groups()
-        try:
-            value = float(angle)
-        except ValueError:
-            return match.group(0)
-        value = math.fmod(value, 2 * math.pi)
-        if value < 0:
-            value += 2 * math.pi
-        if value >= 2 * math.pi:
-            value = 0.0
-        return f"{indent}{gate}({value!r}){rest}"
-
-    return _ROTATION_LINE.sub(normalize, qasm)
-
-
 def to_ionq_qasm3(qasm: str) -> str:
     """Rewrite an OpenQASM 3 program into the subset IonQ runs as written.
 
@@ -203,7 +217,7 @@ def to_ionq_qasm3(qasm: str) -> str:
     splits whole-register measurements and resets into one statement per qubit. Each
     ``ccx`` (including one unrolled from ``ctrl(2) @ x``) is replaced by ``h``, ``t``,
     ``tdg`` and ``cx`` gates. Any other unsupported gate left over is rebased to ``rx``,
-    ``ry``, ``rz`` and ``cx``. Finally, rotation angles are written in [0, 2π).
+    ``ry``, ``rz`` and ``cx``. Rewritten angles use decimal notation.
 
     Args:
         qasm: An OpenQASM 3 program.
@@ -227,7 +241,7 @@ def to_ionq_qasm3(qasm: str) -> str:
             f"Could not rewrite the program into OpenQASM 3 that IonQ supports: {err}"
         ) from err
 
-    rewritten = _normalize_angles(rewritten)
+    rewritten = _EXPONENT_ANGLE.sub(lambda m: m[1] + format(Decimal(m[2]), "f"), rewritten)
     if problems := find_unsupported(rewritten):
         raise ProgramConversionError(
             "Could not rewrite the program into OpenQASM 3 that IonQ supports. "
