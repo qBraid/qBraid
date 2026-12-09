@@ -47,6 +47,7 @@ Writing an entry:
 ### Removed
 
 ### Fixed
+- The Quil `U` gate now converts in `pyquil_to_cirq` instead of raising `UndefinedQuilGate`, matching pyQuil's unitary. A `U` with a symbolic angle still does not convert. A gate with a `DAGGER` or `CONTROLLED` modifier now raises `UnsupportedQuilInstruction` instead of converting to the unmodified gate ([#1589](https://github.com/qBraid/qBraid/pull/1589))
 - Open Quantum simulators such as `qr:sim` now report `device.simulator` as `True`. They were reported as QPUs ([#1583](https://github.com/qBraid/qBraid/pull/1583))
 - Open Quantum device status follows the backend's live availability. A queued job with a cancel in progress reports `CANCELLING`, `result()` reads counts wrapped as `counts` or `measurement_counts`, and an unverified email raises an error that points at https://www.openquantum.com.
 - Fixed `qbraid.visualization.circuit_drawer` failing to import with pyqasm 1.4.0, which moved `draw` out of `pyqasm.printer` ([#1569](https://github.com/qBraid/qBraid/pull/1569))

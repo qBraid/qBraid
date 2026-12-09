@@ -241,3 +241,46 @@ def test_bare_reset_resets_every_qubit_used():
     circuit = circuit_from_quil("X 0\nRESET\nH 2")
     expected = Circuit([X(q0), ResetChannel()(q0), ResetChannel()(q2), H(q2)])
     assert circuit == expected
+
+
+@pytest.mark.parametrize(
+    "theta, phi, lam",
+    [(0.1, 0.2, 0.3), (np.pi, 0.0, np.pi), (np.pi / 2, -0.7, 2.4), (0.0, 0.9, 0.4)],
+)
+def test_u_gate_matches_pyquil_unitary(theta, phi, lam):
+    """U(theta, phi, lambda) parses to the Cirq gate with the same unitary, phase included.
+
+    Quil's U is not Rz Ry Rz: it carries a global phase of exp(i (phi + lambda) / 2), which
+    a controlled U would turn into a relative phase.
+    """
+    quil = f"U({theta}, {phi}, {lam}) 0"
+    circuit = circuit_from_quil(quil)
+    assert np.allclose(
+        circuit.unitary(qubit_order=LineQubit.range(1)),
+        program_unitary(Program(quil), n_qubits=1),
+    )
+
+
+def test_u_gate_acts_on_the_named_qubit():
+    """U lands on the qubit the Quil line names, next to other gates."""
+    circuit = circuit_from_quil("H 0\nU(0.1, 0.2, 0.3) 1")
+    assert sorted(q.x for q in circuit.all_qubits()) == [0, 1]
+    assert np.allclose(
+        circuit.unitary(qubit_order=LineQubit.range(2)[::-1]),
+        program_unitary(Program("H 0\nU(0.1, 0.2, 0.3) 1"), n_qubits=2),
+    )
+
+
+@pytest.mark.parametrize(
+    "quil",
+    [
+        "DAGGER U(0.1, 0.2, 0.3) 0",
+        "CONTROLLED U(0.1, 0.2, 0.3) 1 0",
+        "DAGGER H 0",
+        "CONTROLLED X 1 0",
+    ],
+)
+def test_gate_modifiers_raise(quil):
+    """A gate with a Quil modifier raises instead of converting to the unmodified gate."""
+    with pytest.raises(UnsupportedQuilInstruction, match="modifier"):
+        circuit_from_quil(quil)

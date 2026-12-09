@@ -183,6 +183,32 @@ def pswap(phi: float) -> MatrixGate:
     return MatrixGate(pswap_matrix)
 
 
+def u(theta: float, phi: float, lam: float) -> MatrixGate:
+    """Returns a Cirq MatrixGate for pyQuil's U gate.
+
+    pyQuil's ``U(theta, phi, lambda)`` is ``P(phi) RY(theta) P(lambda)`` with ``P`` the phase
+    gate, so unlike an ``Rz Ry Rz`` product it carries a global phase of
+    ``exp(i (phi + lambda) / 2)``. The matrix is built exactly, global phase included.
+
+    Args:
+        theta: Rotation angle (in radians).
+        phi: Phase angle applied after the rotation (in radians).
+        lam: Phase angle applied before the rotation (in radians).
+
+    Returns:
+        A MatrixGate equivalent to a U gate of given angles.
+    """
+    cos, sin = np.cos(theta / 2), np.sin(theta / 2)
+    matrix = np.array(
+        [
+            [cos, -np.exp(1j * lam) * sin],
+            [np.exp(1j * phi) * sin, np.exp(1j * (phi + lam)) * cos],
+        ],
+        dtype=complex,
+    )
+    return MatrixGate(matrix)
+
+
 def xy(param: float) -> ISwapPowGate:
     """Returns an ISWAP-family gate as a Cirq ISwapPowGate with exponent
     determined by the input param. The angle parameter of pyQuil's XY gate
@@ -266,6 +292,7 @@ SUPPORTED_GATES: dict[str, Union[Gate, Callable[..., Gate]]] = {
     "S": S,
     "SWAP": SWAP,
     "T": T,
+    "U": u,
     "X": X,
     "Y": Y,
     "Z": Z,
@@ -491,6 +518,12 @@ def circuit_from_quil(quil: str) -> Circuit:
             line_qubits = list(LineQubit(q.index) for q in inst.qubits)
             if quil_gate_name not in defined_gates:
                 raise UndefinedQuilGate(f"Quil gate {quil_gate_name} not supported in Cirq.")
+            # Converting without the modifiers would return a different gate.
+            if inst.modifiers:
+                raise UnsupportedQuilInstruction(
+                    f"Quil gate modifier(s) {' '.join(inst.modifiers)} on {quil_gate_name} "
+                    f"not currently supported in Cirq."
+                )
             cirq_gate_fn = defined_gates[quil_gate_name]
             if quil_gate_params:
                 cirq_params = [_quil_param_to_sympy(p, declared_sizes) for p in quil_gate_params]
