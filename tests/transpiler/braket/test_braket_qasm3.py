@@ -948,3 +948,35 @@ def test_qasm3_to_braket_numbers_bits_of_uneven_depth():
         "b[0] = measure q[2];",
     ]
     assert LocalSimulator().run(circuit, shots=10).result().measurement_counts == {"100": 10}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("qubit[1] q;\nbit[1] c;\nc[0][0] = measure q[0];", id="two_indices"),
+        pytest.param(
+            "input int s;\nqubit[2] q;\nbit[2] c;\nc[0:s:1] = measure q[0:1];",
+            id="range_step_not_literal",
+        ),
+        pytest.param("qubit[2] q;\nlet a = q[0:1];\nmeasure a;", id="qubit_alias"),
+        pytest.param(
+            "const int n = 2;\nqubit[n] q;\nbit[2] c;\nc = measure q;", id="qubit_size_not_literal"
+        ),
+        pytest.param("qubit[1] q;\nc[0] = measure q[0];", id="bits_not_declared"),
+    ],
+)
+def test_measured_bits_rejects_programs_it_cannot_read(body):
+    """The bit reader gives up, so the converter falls back, on any program whose bits it
+    cannot read exactly.
+    """
+    module = importlib.import_module("qbraid.transpiler.conversions.qasm3.qasm3_to_braket")
+    program = module.openqasm3.parse(f"OPENQASM 3.0;\n{body}")
+    with pytest.raises(module._UnresolvedBits):  # pylint: disable=protected-access
+        module._measured_bits(program)  # pylint: disable=protected-access
+
+
+def test_measured_bits_reads_physical_qubit_without_destination():
+    """A bare ``measure $0;`` measures one qubit and gets the first unnamed bit."""
+    module = importlib.import_module("qbraid.transpiler.conversions.qasm3.qasm3_to_braket")
+    program = module.openqasm3.parse("OPENQASM 3.0;\nmeasure $0;")
+    assert module._measured_bits(program) == [((1, 0, 0), 0)]  # pylint: disable=protected-access
