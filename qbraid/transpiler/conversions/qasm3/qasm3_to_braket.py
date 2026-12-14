@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import openqasm3
 import pyqasm
 from openqasm3 import ast
 from openqasm3.visitor import QASMVisitor
@@ -118,6 +119,7 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
 
     """
     prior_errors: list[tuple[str, BaseException]] = []
+    unrolled: ast.Program | None = None
 
     try:
         module = pyqasm.loads(qasm)
@@ -142,6 +144,7 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
         try:
             module.unroll()
             qasm = pyqasm.dumps(module)
+            unrolled = module.unrolled_ast
         except ValidationError as err:
             prior_errors.append(("PyQASM validation", err))
         else:
@@ -159,7 +162,7 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
 
     try:
         program = braket_openqasm.Program(source=qasm)
-        return braket_circuits.Circuit.from_ir(source=program.source, inputs=program.inputs)
+        circuit = braket_circuits.Circuit.from_ir(source=program.source, inputs=program.inputs)
     except Exception as err:
         detail = describe_error(err)
         msg = f"Error converting qasm3 string to braket circuit: {detail}"
@@ -169,3 +172,163 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
         if prior:
             msg += ". Prior errors: " + "; ".join(f"{label}: {text}" for label, text in prior)
         raise QasmError(msg) from err
+
+    _number_measurements(circuit, unrolled, program.source)
+    return circuit
+
+
+class _UnresolvedBits(Exception):
+    """A measurement whose classical bits cannot be read from the program text."""
+
+
+class _MeasurementCounter(QASMVisitor):
+    """Counts every measurement statement, however deeply it is nested."""
+
+    def __init__(self):
+        self.count = 0
+
+    # pylint: disable-next=invalid-name,unused-argument
+    def visit_QuantumMeasurementStatement(self, node, context=None) -> None:
+        """Count one measurement statement."""
+        self.count += 1
+
+
+def _literal_indices(target: ast.IndexedIdentifier) -> list[int]:
+    """The integer indices of ``target``, such as ``[1]`` for ``c[1]`` or ``[0, 1]`` for
+    ``q[0:1]``. Raises ``_UnresolvedBits`` for anything but integer literals.
+    """
+    if len(target.indices) != 1:
+        raise _UnresolvedBits
+    element = target.indices[0]
+    values = element.values if isinstance(element, ast.DiscreteSet) else element
+    indices: list[int] = []
+    for value in values:
+        if isinstance(value, ast.IntegerLiteral):
+            indices.append(value.value)
+        elif isinstance(value, ast.RangeDefinition) and all(
+            isinstance(bound, ast.IntegerLiteral) for bound in (value.start, value.end)
+        ):
+            if value.step is None:
+                step = 1
+            elif isinstance(value.step, ast.IntegerLiteral):
+                step = value.step.value
+            else:
+                raise _UnresolvedBits
+            # OpenQASM ranges include their end
+            indices.extend(range(value.start.value, value.end.value + 1, step))
+        else:
+            raise _UnresolvedBits
+    return indices
+
+
+def _measured_bits(program: ast.Program) -> list[tuple[tuple[int, int, int], int]]:
+    """Read, for each qubit a program measures, which classical bit receives the result.
+
+    Returns one ``(key, index)`` pair per measured qubit, in program order. ``key`` sorts
+    the bits into the order the circuit should use: ``(0, register, bit)`` for a bit of the
+    ``register``-th declared register, then ``(1, n, 0)`` for a measurement with no
+    destination, where ``n`` is its position in program order. ``index`` is the bit index
+    ``Circuit.from_ir`` gives that measurement, so the caller can check it paired each
+    measurement correctly.
+
+    Raises ``_UnresolvedBits`` if any measurement is inside a loop, branch or subroutine,
+    or uses an index that is not an integer literal.
+    """
+    registers: dict[str, int] = {}
+    qubit_sizes: dict[str, int] = {}
+    bits: list[tuple[tuple[int, int, int], int]] = []
+    statements_seen = 0
+
+    def qubit_count(operand: ast.Identifier | ast.IndexedIdentifier) -> int:
+        if isinstance(operand, ast.IndexedIdentifier):
+            return len(_literal_indices(operand))
+        if operand.name.startswith("$"):
+            return 1
+        if operand.name not in qubit_sizes:
+            raise _UnresolvedBits
+        return qubit_sizes[operand.name]
+
+    def visit(statements: list[ast.Statement]) -> None:
+        nonlocal statements_seen
+        for statement in statements:
+            if isinstance(statement, (ast.ClassicalDeclaration, ast.IODeclaration)):
+                if isinstance(statement.type, ast.BitType):
+                    registers[statement.identifier.name] = len(registers)
+            elif isinstance(statement, ast.QubitDeclaration):
+                size = statement.size
+                if size is not None and not isinstance(size, ast.IntegerLiteral):
+                    raise _UnresolvedBits
+                qubit_sizes[statement.qubit.name] = 1 if size is None else size.value
+            elif isinstance(statement, ast.Box):
+                visit(statement.body)
+            elif isinstance(statement, ast.QuantumMeasurementStatement):
+                statements_seen += 1
+                target = statement.target
+                if target is None:
+                    for index in range(qubit_count(statement.measure.qubit)):
+                        bits.append(((1, len(bits), 0), index))
+                    continue
+                name = target.name if isinstance(target, ast.Identifier) else target.name.name
+                if name not in registers:
+                    raise _UnresolvedBits
+                if isinstance(target, ast.Identifier):
+                    indices = range(qubit_count(statement.measure.qubit))
+                else:
+                    indices = _literal_indices(target)
+                bits.extend(((0, registers[name], index), index) for index in indices)
+
+    visit(program.statements)
+    counter = _MeasurementCounter()
+    counter.visit(program)
+    if counter.count != statements_seen:
+        raise _UnresolvedBits
+    return bits
+
+
+def _number_measurements(
+    circuit: braket.circuits.Circuit, unrolled: ast.Program | None, source: str
+) -> None:
+    """Give each classical bit of the program its own bit in the Braket circuit.
+
+    ``source`` is the program ``Circuit.from_ir`` read. ``unrolled`` is pyqasm's unrolled
+    form of it, if unrolling succeeded, which saves parsing ``source`` again.
+
+    ``Circuit.from_ir`` keeps only a measurement's index inside its own register, so
+    ``c[0] = measure q[0]`` and ``d[0] = measure q[1]`` both become ``b[0]``, and Braket's
+    single ``bit[n]`` register makes an index of ``n`` or more invalid.
+
+    Bits are numbered register by register in declaration order, then by index inside
+    each register, with unused indices dropped. Measurements without a destination
+    follow, in program order. This is the clbit order ``transpile(program, "qiskit")``
+    gives, and for one register it keeps Braket's own order.
+
+    If the bits cannot be read from the program, for example a measurement in a loop,
+    distinct bits keep their order with gaps closed and colliding bits are numbered in
+    program order.
+    """
+    measures = [
+        instruction.operator
+        for instruction in circuit.instructions
+        if isinstance(instruction.operator, braket_circuits.Measure)
+    ]
+    if not measures:
+        return
+    # pylint: disable=protected-access
+    from_ir_indices = [measure._target_index or 0 for measure in measures]
+    try:
+        bits = _measured_bits(unrolled if unrolled is not None else openqasm3.parse(source))
+    # from_ir already accepted the program, so a failure here only means falling back
+    except Exception:  # pylint: disable=broad-exception-caught
+        bits = None
+
+    if bits is not None and [index for _, index in bits] == from_ir_indices:
+        keys = [key for key, _ in bits]
+    elif len(set(from_ir_indices)) == len(from_ir_indices):
+        keys = from_ir_indices
+    else:
+        keys = list(range(len(measures)))
+
+    position = {key: rank for rank, key in enumerate(sorted(set(keys)))}
+    for measure, key in zip(measures, keys):
+        measure._target_index = position[key]
+    # pylint: enable=protected-access
