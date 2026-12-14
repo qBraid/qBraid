@@ -749,9 +749,47 @@ def test_qasm3_to_braket_unresolved_bits_stay_unique():
         d[0] = measure q[2];
         """
     ).strip()
-    assert _measure_lines(qasm3_to_braket(qasm_input)) == [
+    with pytest.warns(UserWarning, match="bits follow program order"):
+        circuit = qasm3_to_braket(qasm_input)
+    assert _measure_lines(circuit) == [
         "bit[3] b;",
         "b[0] = measure q[0];",
         "b[1] = measure q[1];",
         "b[2] = measure q[2];",
     ]
+
+
+def test_qasm3_to_braket_warns_when_bits_keep_register_index():
+    """pyqasm cannot unroll a negative index next to an ``input``, and the converter cannot
+    read it either. Braket's own indices are distinct, so they stay, with a warning that
+    they may not follow declaration order: here ``d`` gets bit 0 although ``c`` comes first.
+    """
+    qasm_input = textwrap.dedent(
+        """
+        OPENQASM 3.0;
+        input float theta;
+        qubit[2] q;
+        bit[2] c;
+        bit[1] d;
+        rx(theta) q[0];
+        d[0] = measure q[0];
+        c[-1] = measure q[1];
+        """
+    ).strip()
+    with pytest.warns(UserWarning, match="index inside its register"):
+        circuit = qasm3_to_braket(qasm_input)
+    assert _measure_lines(circuit) == ["bit[2] b;", "b[0] = measure q[0];", "b[1] = measure q[1];"]
+
+
+def test_qasm3_to_braket_bit_reading_errors_propagate(monkeypatch):
+    """Only a program the converter cannot read falls back. Any other error is a bug and
+    must surface instead of quietly changing the bit order.
+    """
+    module = importlib.import_module("qbraid.transpiler.conversions.qasm3.qasm3_to_braket")
+
+    def broken(_program):
+        raise TypeError("bug")
+
+    monkeypatch.setattr(module, "_measured_bits", broken)
+    with pytest.raises(TypeError, match="bug"):
+        qasm3_to_braket(_TWO_REGISTERS)

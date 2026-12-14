@@ -18,11 +18,13 @@ Module for converting Braket circuits to/from OpenQASM 3
 """
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 import openqasm3
 import pyqasm
 from openqasm3 import ast
+from openqasm3.parser import QASM3ParsingError
 from openqasm3.visitor import QASMVisitor
 from pyqasm.exceptions import ValidationError
 from qbraid_core._import import LazyLoader
@@ -177,6 +179,9 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
     return circuit
 
 
+_UNREAD_BITS = "Could not read which classical bit each measurement writes"
+
+
 class _UnresolvedBits(Exception):
     """A measurement whose classical bits cannot be read from the program text."""
 
@@ -304,7 +309,7 @@ def _number_measurements(
 
     If the bits cannot be read from the program, for example a measurement in a loop,
     distinct bits keep their order with gaps closed and colliding bits are numbered in
-    program order.
+    program order. Either way a warning names the order used.
     """
     measures = [
         instruction.operator
@@ -317,16 +322,21 @@ def _number_measurements(
     from_ir_indices = [measure._target_index or 0 for measure in measures]
     try:
         bits = _measured_bits(unrolled if unrolled is not None else openqasm3.parse(source))
-    # from_ir already accepted the program, so a failure here only means falling back
-    except Exception:  # pylint: disable=broad-exception-caught
+    except (_UnresolvedBits, QASM3ParsingError):
         bits = None
 
     if bits is not None and [index for _, index in bits] == from_ir_indices:
         keys = [key for key, _ in bits]
     elif len(set(from_ir_indices)) == len(from_ir_indices):
         keys = from_ir_indices
+        warnings.warn(
+            f"{_UNREAD_BITS}, so each Braket bit follows the measurement's index inside its "
+            "register, which may not match declaration order.",
+            stacklevel=3,
+        )
     else:
         keys = list(range(len(measures)))
+        warnings.warn(f"{_UNREAD_BITS}, so the Braket bits follow program order.", stacklevel=3)
 
     position = {key: rank for rank, key in enumerate(sorted(set(keys)))}
     for measure, key in zip(measures, keys):
