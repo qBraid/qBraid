@@ -731,6 +731,33 @@ def test_qasm3_to_braket_numbers_physical_qubit_bits():
     ]
 
 
+def _braket_reads_expression_targets() -> bool:
+    """Whether the installed Braket interpreter converts the programs the bit-reading
+    fallback needs: an ``input`` parameter, a measurement inside a loop and a negative
+    bit index. Older interpreters (e.g. amazon-braket-default-simulator 1.33, which pip
+    resolves on Python 3.10) accept only integer literals there, so such programs cannot
+    reach the fallback at all.
+    """
+    programs = [
+        "OPENQASM 3.0;\ninput float theta;\nqubit[2] q;\nbit[2] c;\nrx(theta) q[0];\n"
+        "for int i in [0:1] {\n  c[i] = measure q[i];\n}",
+        "OPENQASM 3.0;\nqubit[2] q;\nbit[2] c;\nc[-1] = measure q[1];",
+    ]
+    try:
+        for source in programs:
+            Circuit.from_ir(source=source)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
+    return True
+
+
+_needs_expression_targets = pytest.mark.skipif(
+    not _braket_reads_expression_targets(),
+    reason="the installed Braket interpreter accepts only integer literal measurement targets",
+)
+
+
+@_needs_expression_targets
 def test_qasm3_to_braket_unresolved_bits_stay_unique():
     """When a measurement runs inside a loop, its bits cannot be read from the program text.
     The converter then numbers colliding bits in program order so none is lost.
@@ -759,6 +786,7 @@ def test_qasm3_to_braket_unresolved_bits_stay_unique():
     ]
 
 
+@_needs_expression_targets
 def test_qasm3_to_braket_warns_when_bits_keep_register_index():
     """pyqasm cannot unroll a negative index next to an ``input``, and the converter cannot
     read it either. Braket's own indices are distinct, so they stay, with a warning that
@@ -855,6 +883,7 @@ def test_qasm3_to_braket_reads_broadcasts_without_unroll(declarations, measureme
     assert _measure_lines(qasm3_to_braket(qasm_input)) == [f"bit[{len(expected)}] b;", *expected]
 
 
+@_needs_expression_targets
 def test_qasm3_to_braket_keeps_distinct_indices_it_cannot_read():
     """A measurement in a loop cannot be read, but Braket's indices are distinct. They keep
     their order with the gap below them closed, and a warning says so.
