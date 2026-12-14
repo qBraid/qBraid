@@ -121,7 +121,8 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
 
     """
     prior_errors: list[tuple[str, BaseException]] = []
-    unrolled: ast.Program | None = None
+    # pyqasm's parse of the program, read later for each measurement's classical bit
+    parsed: ast.Program | None = None
 
     try:
         module = pyqasm.loads(qasm)
@@ -143,10 +144,11 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
         raise QasmError(_FEEDFORWARD_ERROR)
 
     if module is not None:
+        parsed = module.original_program
         try:
             module.unroll()
             qasm = pyqasm.dumps(module)
-            unrolled = module.unrolled_ast
+            parsed = module.unrolled_ast
         except ValidationError as err:
             prior_errors.append(("PyQASM validation", err))
         else:
@@ -175,7 +177,7 @@ def qasm3_to_braket(qasm: Qasm3StringType) -> braket.circuits.Circuit:
             msg += ". Prior errors: " + "; ".join(f"{label}: {text}" for label, text in prior)
         raise QasmError(msg) from err
 
-    _number_measurements(circuit, unrolled, program.source)
+    _number_measurements(circuit, parsed, program.source)
     return circuit
 
 
@@ -291,12 +293,13 @@ def _measured_bits(program: ast.Program) -> list[tuple[tuple[int, int, int], int
 
 
 def _number_measurements(
-    circuit: braket.circuits.Circuit, unrolled: ast.Program | None, source: str
+    circuit: braket.circuits.Circuit, parsed: ast.Program | None, source: str
 ) -> None:
     """Give each classical bit of the program its own bit in the Braket circuit.
 
-    ``source`` is the program ``Circuit.from_ir`` read. ``unrolled`` is pyqasm's unrolled
-    form of it, if unrolling succeeded, which saves parsing ``source`` again.
+    ``source`` is the program ``Circuit.from_ir`` read. ``parsed`` is pyqasm's parse of
+    it: the unrolled form if unrolling succeeded, else the original. ``source`` is parsed
+    again only when pyqasm could not load the program.
 
     ``Circuit.from_ir`` keeps only a measurement's index inside its own register, so
     ``c[0] = measure q[0]`` and ``d[0] = measure q[1]`` both become ``b[0]``, and Braket's
@@ -321,7 +324,7 @@ def _number_measurements(
     # pylint: disable=protected-access
     from_ir_indices = [measure._target_index or 0 for measure in measures]
     try:
-        bits = _measured_bits(unrolled if unrolled is not None else openqasm3.parse(source))
+        bits = _measured_bits(parsed if parsed is not None else openqasm3.parse(source))
     except (_UnresolvedBits, QASM3ParsingError):
         bits = None
 

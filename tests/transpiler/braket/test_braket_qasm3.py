@@ -793,3 +793,32 @@ def test_qasm3_to_braket_bit_reading_errors_propagate(monkeypatch):
     monkeypatch.setattr(module, "_measured_bits", broken)
     with pytest.raises(TypeError, match="bug"):
         qasm3_to_braket(_TWO_REGISTERS)
+
+
+def test_qasm3_to_braket_reuses_pyqasm_parse_when_unroll_fails(monkeypatch):
+    """When pyqasm loads a program but cannot unroll it, the converter reads the bits from
+    pyqasm's parse instead of parsing the source a second time.
+    """
+    module = importlib.import_module("qbraid.transpiler.conversions.qasm3.qasm3_to_braket")
+    monkeypatch.setattr(module, "openqasm3", Mock(parse=Mock(side_effect=AssertionError("parsed"))))
+    qasm_input = "OPENQASM 3.0;\ninput float theta;\nqubit[2] q;\nbit[1] c;\nbit[1] d;\n"
+    qasm_input += "rx(theta) q[0];\nd[0] = measure q[0];\nc[0] = measure q[1];"
+    assert _measure_lines(qasm3_to_braket(qasm_input)) == [
+        "bit[2] b;",
+        "b[1] = measure q[0];",
+        "b[0] = measure q[1];",
+    ]
+
+
+def test_qasm3_to_braket_parses_source_when_pyqasm_cannot_load():
+    """pyqasm rejects a program with no version header, which Braket accepts. The converter
+    then parses the source itself and still numbers bits in declaration order.
+    """
+    qasm_input = (
+        "qubit[2] q;\nbit[1] c;\nbit[1] d;\nx q[0];\nd[0] = measure q[0];\nc[0] = measure q[1];"
+    )
+    assert _measure_lines(qasm3_to_braket(qasm_input)) == [
+        "bit[2] b;",
+        "b[1] = measure q[0];",
+        "b[0] = measure q[1];",
+    ]
