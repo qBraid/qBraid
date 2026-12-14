@@ -53,7 +53,7 @@ from qbraid.runtime.aws.job import AmazonBraketVersionError, BraketQuantumTask
 from qbraid.runtime.aws.provider import BraketProvider
 from qbraid.runtime.aws.result_builder import BraketGateModelResultBuilder
 from qbraid.runtime.exceptions import JobStateError, ProgramValidationError
-from qbraid.transpiler import Conversion, ConversionGraph
+from qbraid.transpiler import Conversion, ConversionGraph, transpile
 
 from ...fixtures.braket.gates import get_braket_gates
 
@@ -1552,3 +1552,50 @@ def test_hash_method_returns_existing_hash(mock_braket_provider_with_credentials
     provider_instance._hash = 9876
     result = provider_instance.__hash__()  # pylint:disable=unnecessary-dunder-call
     assert result == 9876
+
+
+def _local_task_data(circuit: Circuit, tags: dict[str, str]):
+    """Run ``circuit`` on the local simulator and read it back through
+    ``BraketQuantumTask.result``, with ``tags`` standing in for the task's AWS tags."""
+    task = Mock()
+    task.state.return_value = "COMPLETED"
+    task.result.return_value = LocalSimulator().run(circuit, shots=10).result()
+    task.metadata.return_value = {
+        "status": "COMPLETED",
+        "quantumTaskArn": "local-task",
+        "deviceArn": SV1_ARN,
+    }
+    task._aws_session.braket_client.get_quantum_task.return_value = {"tags": tags}
+    return BraketQuantumTask("local-task", task=task).result().data
+
+
+@pytest.mark.parametrize(
+    "qasm_input",
+    [
+        "qubit[2] q;\nbit[1] c;\nbit[1] d;\nx q[0];\nd[0] = measure q[0];\nc[0] = measure q[1];",
+        "qubit[3] q;\nbit[1] c;\nbit[1] d;\nx q[0];\nx q[2];\n"
+        "d[0] = measure q[0];\nc[0] = measure q[1];",
+        "qubit[3] q;\nbit[2] c;\nx q[0];\nx q[2];\nc[1] = measure q[0];\nc[0] = measure q[1];",
+    ],
+    ids=["two-registers", "two-registers-partial", "one-register-out-of-order"],
+)
+def test_padded_measurements_keep_bit_order(qasm_input):
+    """Padding for IonQ and the Amazon Braket simulators must not change the counts. The
+    marginal follows the classical bit order Braket returns, not the order the
+    measurements appear in the program.
+    """
+    circuit = transpile(f"OPENQASM 3.0;\n{qasm_input}", "braket")
+    unpadded = _local_task_data(circuit, tags={})
+
+    program = load_program(circuit.copy())
+    program.pad_measurements()
+    padded_circuit = program.program
+    # BraketDevice.submit tags the task this way
+    tag = "/".join(str(qubit) for qubit in padded_circuit.partial_measurement_qubits)
+    padded = _local_task_data(padded_circuit, tags={"partial_measurement_qubits": tag})
+
+    # c = q[1] = 0 is bit 0 and the other bit, q[0] = 1, is bit 1. Braket reports "01";
+    # qBraid reverses it to "10", the same string Qiskit gives.
+    assert unpadded.get_counts() == {"10": 10}
+    assert padded.get_counts() == unpadded.get_counts()
+    np.testing.assert_array_equal(padded.measurements, unpadded.measurements)

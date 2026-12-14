@@ -47,6 +47,7 @@ Writing an entry:
 ### Removed
 
 ### Fixed
+- Converting an OpenQASM 3 program to Braket no longer loses measurements from a second classical register or a bare `measure q;`, nor gives an invalid bit for a register with unused bits. Bits follow declaration order, as in Qiskit. On IonQ and the Amazon Braket simulators, `pad_measurements` now lists measured qubits in bit order, so counts match the unpadded run. This also changes counts for a single register measured out of bit order, which before came back in program order ([#1594](https://github.com/qBraid/qBraid/pull/1594))
 - Open Quantum simulators such as `qr:sim` now report `device.simulator` as `True`. They were reported as QPUs ([#1583](https://github.com/qBraid/qBraid/pull/1583))
 - Open Quantum device status follows the backend's live availability. A queued job with a cancel in progress reports `CANCELLING`, `result()` reads counts wrapped as `counts` or `measurement_counts`, and an unverified email raises an error that points at https://www.openquantum.com.
 - Fixed `qbraid.visualization.circuit_drawer` failing to import with pyqasm 1.4.0, which moved `draw` out of `pyqasm.printer` ([#1569](https://github.com/qBraid/qBraid/pull/1569))
