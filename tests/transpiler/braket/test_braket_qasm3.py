@@ -822,3 +822,100 @@ def test_qasm3_to_braket_parses_source_when_pyqasm_cannot_load():
         "b[1] = measure q[0];",
         "b[0] = measure q[1];",
     ]
+
+
+@pytest.mark.parametrize(
+    "declarations, measurements, expected",
+    [
+        (
+            "qubit[2] q;\nqubit[1] r;\nbit[1] d;",
+            "measure q;\nd[0] = measure r[0];",
+            ["b[1] = measure q[0];", "b[2] = measure q[1];", "b[0] = measure q[2];"],
+        ),
+        (
+            "qubit[2] q;\nqubit[1] r;\nbit[2] c;\nbit[1] d;",
+            "d[0] = measure r[0];\nc = measure q;",
+            ["b[2] = measure q[2];", "b[0] = measure q[0];", "b[1] = measure q[1];"],
+        ),
+        (
+            "qubit[3] q;\nbit[1] d;\nbit[4] c;",
+            "c[0:2:3] = measure q[0:2:3];\nd[0] = measure q[1];",
+            ["b[1] = measure q[0];", "b[2] = measure q[2];", "b[0] = measure q[1];"],
+        ),
+    ],
+    ids=["bare-register", "register-to-register", "stepped-range"],
+)
+def test_qasm3_to_braket_reads_broadcasts_without_unroll(declarations, measurements, expected):
+    """An ``input`` stops pyqasm from unrolling, so the converter reads broadcast and stepped
+    measurements as written. Bits still follow declaration order, then bare measurements.
+    """
+    qasm_input = (
+        f"OPENQASM 3.0;\ninput float theta;\n{declarations}\nrx(theta) q[0];\n{measurements}"
+    )
+    assert _measure_lines(qasm3_to_braket(qasm_input)) == [f"bit[{len(expected)}] b;", *expected]
+
+
+def test_qasm3_to_braket_keeps_distinct_indices_it_cannot_read():
+    """A measurement in a loop cannot be read, but Braket's indices are distinct. They keep
+    their order with the gap below them closed, and a warning says so.
+    """
+    qasm_input = textwrap.dedent(
+        """
+        OPENQASM 3.0;
+        input float theta;
+        qubit[2] q;
+        bit[4] c;
+        rx(theta) q[0];
+        for int i in [0:1] {
+          c[i + 2] = measure q[i];
+        }
+        """
+    ).strip()
+    with pytest.warns(UserWarning, match="index inside its register"):
+        circuit = qasm3_to_braket(qasm_input)
+    assert _measure_lines(circuit) == ["bit[2] b;", "b[0] = measure q[0];", "b[1] = measure q[1];"]
+
+
+def test_qasm3_to_braket_rejects_reading_that_disagrees_with_braket(monkeypatch):
+    """The converter uses its reading only if it pairs each measurement with the index
+    ``Circuit.from_ir`` gave it. Otherwise it falls back and warns.
+    """
+    module = importlib.import_module("qbraid.transpiler.conversions.qasm3.qasm3_to_braket")
+    # from_ir gives both measurements of _TWO_REGISTERS index 0; this reading says 0 and 1
+    monkeypatch.setattr(module, "_measured_bits", lambda _: [((0, 1, 0), 0), ((0, 0, 0), 1)])
+    with pytest.warns(UserWarning, match="bits follow program order"):
+        circuit = qasm3_to_braket(_TWO_REGISTERS)
+    assert _measure_lines(circuit) == ["bit[2] b;", "b[0] = measure q[0];", "b[1] = measure q[1];"]
+
+
+def test_qasm3_to_braket_numbers_bits_of_uneven_depth():
+    """A measurement on the deepest qubit comes first in the program. Its bit still follows
+    declaration order, and the simulator returns it there.
+    """
+    from braket.devices import LocalSimulator  # pylint: disable=import-outside-toplevel
+
+    qasm_input = textwrap.dedent(
+        """
+        OPENQASM 3.0;
+        qubit[3] q;
+        bit[1] c;
+        bit[1] d;
+        bit[1] e;
+        x q[2];
+        h q[0];
+        h q[0];
+        h q[0];
+        h q[0];
+        e[0] = measure q[0];
+        d[0] = measure q[1];
+        c[0] = measure q[2];
+        """
+    ).strip()
+    circuit = qasm3_to_braket(qasm_input)
+    assert _measure_lines(circuit) == [
+        "bit[3] b;",
+        "b[2] = measure q[0];",
+        "b[1] = measure q[1];",
+        "b[0] = measure q[2];",
+    ]
+    assert LocalSimulator().run(circuit, shots=10).result().measurement_counts == {"100": 10}
