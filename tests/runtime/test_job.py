@@ -19,6 +19,7 @@ Unit tests for quantum jobs functions and data types
 
 """
 import asyncio
+import logging
 import time
 from unittest.mock import patch
 
@@ -179,6 +180,38 @@ def test_cancel_job():
     )
     with pytest.raises(QbraidRuntimeError):
         nonterminal_job.cancel()
+
+
+class PersistentCancellingClient(FakeQbraidClient):
+    """Fake client whose job stays CANCELLING until the provider confirms (never, here)."""
+
+    def get_job(self, job_qrn):  # pylint: disable=unused-argument
+        return RuntimeJob.model_validate(self._job_data.copy())
+
+
+def test_cancel_warns_when_job_is_still_cancelling(caplog):
+    """A cancel the provider has not confirmed logs a warning and still returns None."""
+    job = QbraidJob(
+        "test_job",
+        client=PersistentCancellingClient(init_status="RUNNING", init_status_text=""),
+    )
+    with caplog.at_level(logging.WARNING, logger="qbraid.runtime.native.job"):
+        with patch.object(QbraidJob, "wait_for_final_state", side_effect=TimeoutError):
+            assert job.cancel() is None
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "still CANCELLING" in warnings[0].getMessage()
+    assert "test_job" in warnings[0].getMessage()
+
+
+def test_cancel_does_not_warn_when_job_reaches_cancelled(caplog):
+    """A cancel that completes stays quiet at WARNING level."""
+    job = QbraidJob("test_job", client=FakeQbraidClient(init_status="RUNNING", init_status_text=""))
+    with caplog.at_level(logging.WARNING, logger="qbraid.runtime.native.job"):
+        assert job.cancel() is None
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 class MockQuantumJob(QuantumJob):
