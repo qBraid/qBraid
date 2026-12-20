@@ -135,7 +135,7 @@ class IonQDevice(QuantumDevice):
                 raise ValueError("All run_inputs must be an instance of ~IonQDict.")
             if run_input.get("format", DEFAULT_FORMAT) != input_format:
                 raise ValueError("All run_inputs must have the same value for key 'format'.")
-            if run_input.get("gateset", DEFAULT_FORMAT) != input_gateset:
+            if run_input.get("gateset", DEFAULT_GATESET) != input_gateset:
                 raise ValueError("All run_inputs must have the same value for key 'gateset'.")
 
             max_qubits = max(max_qubits, run_input["qubits"])

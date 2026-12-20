@@ -849,6 +849,24 @@ def test_squash_multicircuit_input_missing_required_field(native_input):
         IonQDevice._squash_multicircuit_input(batch_input)
 
 
+def test_squash_multicircuit_input_missing_gateset_defaults_to_qis():
+    """Test that a missing gateset defaults to DEFAULT_GATESET for every circuit."""
+    circuit_input = {"qubits": 1, "circuit": [{"gate": "h", "target": 0}]}
+    batch_input = [circuit_input, dict(circuit_input)]
+
+    result = IonQDevice._squash_multicircuit_input(batch_input)
+
+    assert result == {
+        "format": "ionq.circuit.v0",
+        "gateset": "qis",
+        "qubits": 1,
+        "circuits": [
+            {"circuit": circuit_input["circuit"], "name": "Circuit 0"},
+            {"circuit": circuit_input["circuit"], "name": "Circuit 1"},
+        ],
+    }
+
+
 def test_squash_multicircuit_input_valid_single_entry(native_input):
     """Test with a valid single entry in batch_input."""
     batch_input = [native_input]
