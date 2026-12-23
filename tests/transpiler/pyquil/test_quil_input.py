@@ -284,3 +284,19 @@ def test_gate_modifiers_raise(quil):
     """A gate with a Quil modifier raises instead of converting to the unmodified gate."""
     with pytest.raises(UnsupportedQuilInstruction, match="modifier"):
         circuit_from_quil(quil)
+
+
+@pytest.mark.parametrize("quil", ["U(SIN(0.5), 0, 0) 0", "U(2*SIN(0.5), COS(0.1), 0.3) 0"])
+def test_u_gate_accepts_quil_function_angles(quil):
+    """A concrete angle written with a Quil function converts like a plain number."""
+    circuit = circuit_from_quil(quil)
+    assert np.allclose(
+        circuit.unitary(qubit_order=LineQubit.range(1)),
+        program_unitary(Program(quil), n_qubits=1),
+    )
+
+
+def test_u_gate_symbolic_angle_raises():
+    """A U angle that depends on a DECLAREd parameter raises a targeted error."""
+    with pytest.raises(UnsupportedQuilInstruction, match="symbolic"):
+        circuit_from_quil("DECLARE theta REAL\nU(theta, 0.1, 0.2) 0")

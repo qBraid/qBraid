@@ -197,12 +197,19 @@ def u(theta: float, phi: float, lam: float) -> MatrixGate:
 
     Returns:
         A MatrixGate equivalent to a U gate of given angles.
+
+    Raises:
+        UnsupportedQuilInstruction: If an angle depends on a DECLAREd parameter.
     """
-    cos, sin = np.cos(theta / 2), np.sin(theta / 2)
+    if any(getattr(angle, "free_symbols", None) for angle in (theta, phi, lam)):
+        raise UnsupportedQuilInstruction("Quil gate U with a symbolic angle not supported in Cirq.")
+    # A Quil function such as SIN(0.5) arrives as a sympy number, which numpy can't take.
+    theta_n, phi_n, lam_n = (complex(angle) for angle in (theta, phi, lam))
+    cos, sin = np.cos(theta_n / 2), np.sin(theta_n / 2)
     matrix = np.array(
         [
-            [cos, -np.exp(1j * lam) * sin],
-            [np.exp(1j * phi) * sin, np.exp(1j * (phi + lam)) * cos],
+            [cos, -np.exp(1j * lam_n) * sin],
+            [np.exp(1j * phi_n) * sin, np.exp(1j * (phi_n + lam_n)) * cos],
         ],
         dtype=complex,
     )
