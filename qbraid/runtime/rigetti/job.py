@@ -228,6 +228,8 @@ class RigettiJob(QuantumJob):
         return qpu_result_data.to_register_map()
 
     _DECLARE_PATTERN = re.compile(r"^\s*DECLARE\s+(\S+)\s", re.MULTILINE)
+    # Raw readout registers that QCS adds for each measured qubit
+    _UNCLASSIFIED_PATTERN = re.compile(r"q\d+_unclassified")
 
     def _register_order(self, declared_registers: set[str]) -> list[str]:
         """Return the declared registers in the program's DECLARE order.
@@ -272,11 +274,15 @@ class RigettiJob(QuantumJob):
 
         # Identify user-declared register names from ro_sources
         # e.g. "ro[0]" -> "ro", "aux[1]" -> "aux"
+        program_registers = self._DECLARE_PATTERN.findall(self._compiled_program or "")
         declared_registers = set()
         for mem_ref in self._ro_sources:
             match = re.match(r"^(.+)\[\d+\]$", mem_ref)
-            if match:
-                declared_registers.add(match.group(1))
+            if not match:
+                continue
+            name = match.group(1)
+            if name in program_registers or not self._UNCLASSIFIED_PATTERN.fullmatch(name):
+                declared_registers.add(name)
 
         if not declared_registers:
             raise RigettiJobError(

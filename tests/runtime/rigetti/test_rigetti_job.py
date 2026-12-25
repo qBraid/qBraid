@@ -710,6 +710,52 @@ class TestRigettiJobParseResults:
             job._parse_results(exec_results)
         assert "compiled_program=" in str(exc_info.value)
 
+    @pytest.mark.parametrize(
+        "compiled_program", ["DECLARE ro BIT[2]\nMEASURE 0 ro[0]\nMEASURE 1 ro[1]\n", None]
+    )
+    def test_parse_results_ignores_unclassified_registers_added_by_qcs(
+        self, rigetti_device: RigettiDevice, compiled_program: str | None
+    ) -> None:
+        """QCS adds a q<N>_unclassified register per measured qubit (#1601)."""
+        ro_sources = {
+            "q0_unclassified[0]": "q0_unclassified",
+            "ro[0]": "q0_classified",
+            "ro[1]": "q1_classified",
+            "q1_unclassified[0]": "q1_unclassified",
+        }
+        exec_results = _make_execution_results(
+            {
+                "q0_classified": [1, 0],
+                "q1_classified": [0, 0],
+                "q0_unclassified": [7, 8],
+                "q1_unclassified": [9, 6],
+            }
+        )
+        job = RigettiJob(
+            job_id=DUMMY_JOB_ID,
+            device=rigetti_device,
+            num_shots=2,
+            ro_sources=ro_sources,
+            compiled_program=compiled_program,
+        )
+
+        assert job._parse_results(exec_results).measurement_counts == {"01": 1, "00": 1}
+
+    def test_parse_results_keeps_a_declared_register_with_an_unclassified_name(
+        self, rigetti_device: RigettiDevice
+    ) -> None:
+        """A register the program declares is the user's, whatever its name."""
+        job = RigettiJob(
+            job_id=DUMMY_JOB_ID,
+            device=rigetti_device,
+            num_shots=1,
+            ro_sources={"ro[0]": "r0", "q0_unclassified[0]": "u0"},
+            compiled_program="DECLARE ro BIT[1]\nDECLARE q0_unclassified BIT[1]\n",
+        )
+        exec_results = _make_execution_results({"r0": [1], "u0": [0]})
+
+        assert job._parse_results(exec_results).measurement_counts == {"01": 1}
+
     def test_parse_results_register_missing_declare_raises(
         self, rigetti_device: RigettiDevice
     ) -> None:
