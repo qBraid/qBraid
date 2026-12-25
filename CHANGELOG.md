@@ -47,6 +47,7 @@ Writing an entry:
 ### Removed
 
 ### Fixed
+- `RigettiJob.result()` works again for Cepheus jobs. It failed with "no DECLARE statement" because QCS now adds `q<N>_unclassified` registers to the readout data.
 - Open Quantum simulators such as `qr:sim` now report `device.simulator` as `True`. They were reported as QPUs ([#1583](https://github.com/qBraid/qBraid/pull/1583))
 - Open Quantum device status follows the backend's live availability. A queued job with a cancel in progress reports `CANCELLING`, `result()` reads counts wrapped as `counts` or `measurement_counts`, and an unverified email raises an error that points at https://www.openquantum.com.
 - Fixed `qbraid.visualization.circuit_drawer` failing to import with pyqasm 1.4.0, which moved `draw` out of `pyqasm.printer` ([#1569](https://github.com/qBraid/qBraid/pull/1569))
