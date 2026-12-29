@@ -16,6 +16,7 @@
 Unit tests for converting Braket circuits to/from OpenQASM
 
 """
+
 import importlib
 import textwrap
 from unittest.mock import Mock
@@ -451,3 +452,68 @@ def test_qasm3_to_braket_malformed_input_defers_downstream():
     with pytest.raises(QasmError) as exc_info:
         qasm3_to_braket("delay this is not valid openqasm")
     assert "Delay instructions are not supported" not in str(exc_info.value)
+
+
+def _measure_lines(circuit: Circuit) -> list[str]:
+    """Return the measurement statements of a Braket circuit's OpenQASM serialization."""
+    source = circuit.to_ir("OPENQASM").source
+    return [line.strip() for line in source.splitlines() if "measure" in line]
+
+
+@pytest.mark.parametrize(
+    "measure_stmts",
+    ["measure q;", "measure q[0];\nmeasure q[1];\nmeasure q[2];"],
+    ids=["whole_register", "separate_statements"],
+)
+def test_qasm3_to_braket_untargeted_measurements_get_own_bits(measure_stmts):
+    """Unrolling splits ``measure q;`` into one statement per qubit. Each qubit must keep
+    its own bit instead of all of them being written to bit 0.
+    """
+    from braket.devices import LocalSimulator  # pylint: disable=import-outside-toplevel
+
+    qasm_input = "OPENQASM 3.0;\nqubit[3] q;\nx q[1];\n" + measure_stmts + "\n"
+    circuit = qasm3_to_braket(qasm_input)
+
+    assert _measure_lines(circuit) == [
+        "b[0] = measure q[0];",
+        "b[1] = measure q[1];",
+        "b[2] = measure q[2];",
+    ]
+    result = LocalSimulator().run(circuit, shots=10).result()
+    assert result.measured_qubits == [0, 1, 2]
+    assert result.measurement_counts == {"010": 10}
+
+
+def test_qasm3_to_braket_untargeted_measurement_bits_avoid_existing_names():
+    """The bit register added for untargeted measurements must not clash with a name
+    the program already uses.
+    """
+    qasm_input = textwrap.dedent(
+        """
+        OPENQASM 3.0;
+        qubit[2] __bits__;
+        x __bits__[0];
+        measure __bits__;
+        """
+    ).strip()
+    circuit = qasm3_to_braket(qasm_input)
+    assert _measure_lines(circuit) == ["b[0] = measure q[0];", "b[1] = measure q[1];"]
+
+
+def test_qasm3_to_braket_discarded_measurement_raises():
+    """A measurement without a target discards its result in OpenQASM, but a Braket
+    circuit would write it to bit 0 and overwrite the kept result there.
+    """
+    qasm_input = textwrap.dedent(
+        """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[4] q;
+        bit[1] c;
+        x q[3];
+        c[0] = measure q[3];
+        measure q[1];
+        """
+    ).strip()
+    with pytest.raises(QasmError, match="cannot discard a measurement result"):
+        qasm3_to_braket(qasm_input)
