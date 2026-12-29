@@ -76,6 +76,7 @@ Writing an entry:
 - `RigettiDevice.status()` now detects maintenance on processors whose QCS calendar is a link to an iCal feed, such as Cepheus-1-108Q. It previously failed to parse the link and reported the device `ONLINE` during maintenance ([#1470](https://github.com/qBraid/qBraid/pull/1470))
 
 ### Dependencies
+- Raised the `qir` extra to `qbraid-qir>=0.6.2,<=0.6.2`. With 0.6.2, `qasm3_to_pyqir` records only the bits a measurement wrote, so counts no longer gain spurious bits or read an unmeasured register, and a program with no measurement records no output ([#1598](https://github.com/qBraid/qBraid/pull/1598))
 - Raised the `pyqasm` floor to 1.4.0 ([#1569](https://github.com/qBraid/qBraid/pull/1569))
 - Capped `openqasm3` below 1.0.2. That release rejects every `OPENQASM 2.0` program in `pyqasm.loads`, which broke OpenQASM 2 conversions on fresh installs ([#1554](https://github.com/qBraid/qBraid/pull/1554))
 - Raised the `qbraid-core` floor from `>=0.6.13` to `>=0.6.36`, which adds the calibration `standardError` and `calibrated` fields ([#1495](https://github.com/qBraid/qBraid/pull/1495)).

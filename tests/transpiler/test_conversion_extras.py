@@ -41,7 +41,7 @@ from qbraid.transpiler.conversions.pennylane import (
     pennylane_to_qiskit,
 )
 from qbraid.transpiler.conversions.pytket import pytket_to_pyqir
-from qbraid.transpiler.conversions.qasm3 import autoqasm_to_qasm3
+from qbraid.transpiler.conversions.qasm3 import autoqasm_to_qasm3, qasm3_to_pyqir
 from qbraid.transpiler.conversions.qiskit import (
     qiskit_to_braket,
     qiskit_to_ionq,
@@ -413,3 +413,67 @@ def test_pennylane_to_cirq_extra_bell_and_qubit_count():
     assert_allclose_up_to_global_phase(
         load_program(program).unitary(), load_program(tape).unitary(), atol=1e-7
     )
+
+
+# ---------------------------------------------------------------------------
+# qasm3_to_pyqir: output recording
+# ---------------------------------------------------------------------------
+
+_QASM3_PREAMBLE = 'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+
+_QIR_RECORDING_CASES = [
+    # Fewer bits measured than qubits. qbraid-qir <= 0.6.1 recorded one result per *qubit*,
+    # so this program recorded results 0, 1 and 2 although only 0 and 1 are ever written.
+    # On the QIR simulator the phantom third result came back as a spurious leading 0 bit.
+    pytest.param(
+        "qubit[3] q;\nbit[2] c;\nh q[0];\nh q[1];\nx q[2];\n"
+        "c[0] = measure q[0];\nc[1] = measure q[1];\n",
+        [0, 1],
+        id="fewer-measured-than-qubits",
+    ),
+    # No measurement: nothing to record. Older versions recorded one result per qubit while
+    # declaring required_num_results=0, which is invalid QIR.
+    pytest.param("qubit[2] q;\nh q[0];\ncx q[0], q[1];\n", [], id="no-measurement"),
+    # Measuring into the second of two registers writes results 2 and 3, not 0 and 1.
+    pytest.param(
+        "qubit[2] q;\nbit[2] c;\nbit[2] c0;\nx q[0];\nc0 = measure q;\n",
+        [2, 3],
+        id="second-register",
+    ),
+]
+
+
+def _qir_result_ids(module, callee: str, arg_index: int) -> list[int]:
+    """Result ids passed as ``args[arg_index]`` to every call of ``callee``, in program order."""
+    ids = []
+    for func in module.functions:
+        for block in func.basic_blocks:
+            for inst in block.instructions:
+                if isinstance(inst, pyqir.Call) and inst.callee.name == callee:
+                    ids.append(pyqir.ptr_id(inst.args[arg_index]))
+    return ids
+
+
+@pytest.mark.skipif(not has_extra(qasm3_to_pyqir), reason="Extra not installed")
+@pytest.mark.skipif(not pyqir_installed, reason="pyqir not installed")
+@pytest.mark.parametrize("body, expected_results", _QIR_RECORDING_CASES)
+def test_qasm3_to_pyqir_records_only_measured_results(body, expected_results):
+    """QIR output recording must follow the results measured, not the qubit count.
+
+    Reading a result no ``mz`` wrote reports uninitialised state as a measurement outcome, and
+    widens the counts keys beyond the declared classical register.
+    """
+    if not hasattr(pyqir, "ptr_id"):
+        pytest.skip("Reading result ids needs pyqir>=0.12")
+
+    module = qasm3_to_pyqir(_QASM3_PREAMBLE + body)
+
+    measured = _qir_result_ids(module, "__quantum__qis__mz__body", 1)
+    recorded = _qir_result_ids(module, "__quantum__rt__result_record_output", 0)
+
+    assert measured == expected_results
+    assert recorded == sorted(set(measured))
+
+    entry_point = next(f for f in module.functions if pyqir.is_entry_point(f))
+    required = pyqir.required_num_results(entry_point) or 0
+    assert all(result < required for result in recorded)
