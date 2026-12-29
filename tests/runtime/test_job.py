@@ -195,7 +195,7 @@ def test_cancel_warns_when_job_is_still_cancelling(caplog):
         "test_job",
         client=PersistentCancellingClient(init_status="RUNNING", init_status_text=""),
     )
-    with caplog.at_level(logging.WARNING, logger="qbraid.runtime.native.job"):
+    with caplog.at_level(logging.WARNING, logger="qbraid"):
         with patch.object(QbraidJob, "wait_for_final_state", side_effect=TimeoutError):
             assert job.cancel() is None
 
@@ -208,7 +208,7 @@ def test_cancel_warns_when_job_is_still_cancelling(caplog):
 def test_cancel_does_not_warn_when_job_reaches_cancelled(caplog):
     """A cancel that completes stays quiet at WARNING level."""
     job = QbraidJob("test_job", client=FakeQbraidClient(init_status="RUNNING", init_status_text=""))
-    with caplog.at_level(logging.WARNING, logger="qbraid.runtime.native.job"):
+    with caplog.at_level(logging.WARNING, logger="qbraid"):
         assert job.cancel() is None
 
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

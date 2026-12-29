@@ -157,13 +157,14 @@ class QbraidJob(QuantumJob):
     def cancel(self) -> None:
         """Attempt to cancel the job.
 
-        The cancel request is sent and the job is polled for up to 3 seconds. A job that the
-        provider has not yet confirmed as cancelled stays ``CANCELLING``, and a warning is
-        logged. It reaches ``CANCELLED`` once the provider confirms, which can take a while for
-        a task waiting on a device. Check :meth:`status` later.
+        The cancel request is sent and the job is polled for up to 3 seconds. If the provider
+        has not confirmed the cancellation by then, the job stays ``CANCELLING`` and a warning
+        is logged. ``CANCELLING`` is not final: the job reaches ``CANCELLED`` only if the
+        cancellation takes effect, and it can still finish first. Check :meth:`status` later.
 
         Raises:
             JobStateError: If the job is already in a terminal state.
+            QuantumRuntimeServiceRequestError: If the API rejects the cancel request.
             QbraidRuntimeError: If the job is neither ``CANCELLED`` nor ``CANCELLING``
                 after the cancel request.
         """
@@ -186,8 +187,8 @@ class QbraidJob(QuantumJob):
         if status == JobStatus.CANCELLING:
             logger.warning(
                 "Cancel request for job %s was accepted, but the job is still CANCELLING. "
-                "It reaches CANCELLED once the provider confirms the cancellation; "
-                "check job.status() later.",
+                "The provider has not confirmed the cancellation yet, so the job may still "
+                "finish; check job.status() later.",
                 self.id,
             )
         else:
