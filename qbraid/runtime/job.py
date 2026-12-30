@@ -126,8 +126,11 @@ class QuantumJob(ABC):
         extra = False
         while not self._has_ended(extra):
             elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early.
+            # Only a regular check may time out, so an extra one never ends the wait early. The
+            # last answer may be from before the deadline, so ask once more.
             if not extra and timeout is not None and elapsed_time >= timeout:
+                if self._has_ended(extra=True):
+                    return
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause, extra = next(pauses)
             sleep(pause)
@@ -161,8 +164,11 @@ class QuantumJob(ABC):
         # calling it on the loop stalls every other coroutine for the round trip.
         while not await asyncio.to_thread(self._has_ended, extra):
             elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early.
+            # Only a regular check may time out, so an extra one never ends the wait early. The
+            # last answer may be from before the deadline, so ask once more.
             if not extra and timeout is not None and elapsed_time >= timeout:
+                if await asyncio.to_thread(self._has_ended, True):
+                    return
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause, extra = next(pauses)
             await asyncio.sleep(pause)

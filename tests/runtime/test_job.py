@@ -20,8 +20,8 @@ Unit tests for quantum jobs functions and data types
 """
 import asyncio
 import time
-from collections.abc import Callable
-from unittest.mock import AsyncMock, patch
+from collections.abc import Callable, Collection
+from unittest.mock import patch
 
 import pytest
 from qbraid_core.services.runtime.schemas import Result as CoreResult
@@ -295,11 +295,18 @@ async def test_async_result_timeout(quantum_job):
 class _FakeClock:
     """A clock that moves only when a job is checked or a wait sleeps."""
 
-    def __init__(self, job: QuantumJob, check_seconds: list[float], ends_at: float) -> None:
+    def __init__(
+        self,
+        job: QuantumJob,
+        check_seconds: list[float],
+        ends_at: float,
+        failing: Collection[float] = (),
+    ) -> None:
         self.now = 0.0
         self.checks = []
         self._seconds = iter(check_seconds)
         self._ends_at = ends_at
+        self._failing = failing
         self._patches = [
             patch.object(job, "is_terminal_state", side_effect=self._check),
             patch("qbraid.runtime.job.monotonic", lambda: self.now),
@@ -311,6 +318,8 @@ class _FakeClock:
     def _check(self) -> bool:
         """Answer with the job's state at the start of the check."""
         self.checks.append(self.now)
+        if self.now in self._failing:
+            raise ConnectionError
         ended = self.now >= self._ends_at
         self.now += next(self._seconds)
         return ended
@@ -378,22 +387,31 @@ def test_extra_checks_do_not_time_out(quantum_job: QuantumJob, wait: Callable[..
     with _FakeClock(quantum_job, [0] * 9, ends_at=99) as clock:
         with pytest.raises(TimeoutError):
             wait(quantum_job, timeout=2)
-    assert clock.checks == [0, 0.5, 1.5, 3, 5]
+    assert clock.checks == [0, 0.5, 1.5, 3, 5, 5]
 
 
 @pytest.mark.parametrize("wait", [_wait, _async_result])
 def test_only_a_regular_check_may_fail(quantum_job: QuantumJob, wait: Callable[..., None]) -> None:
     """A request that fails on an extra check is tried again by the regular one."""
-    with patch("qbraid.runtime.job.sleep"), patch("qbraid.runtime.job.asyncio.sleep", AsyncMock()):
-        answers = [False, ConnectionError, ConnectionError, ConnectionError, True]
-        with patch.object(quantum_job, "is_terminal_state", side_effect=answers) as check:
-            wait(quantum_job)
-        assert check.call_count == 5
+    with _FakeClock(quantum_job, [0] * 5, ends_at=4, failing={0.5, 1.5, 3}) as clock:
+        wait(quantum_job)
+    assert clock.checks == [0, 0.5, 1.5, 3, 5]
 
-        answers = [False, False, False, False, ConnectionError]
-        with patch.object(quantum_job, "is_terminal_state", side_effect=answers):
-            with pytest.raises(ConnectionError):
-                wait(quantum_job)
+    with _FakeClock(quantum_job, [0] * 5, ends_at=4, failing={5}):
+        with pytest.raises(ConnectionError):
+            wait(quantum_job)
+
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+@pytest.mark.parametrize("kwargs", [{"timeout": 6}, {"timeout": 6, "poll_interval": 5}])
+def test_a_job_that_ends_in_time_does_not_time_out(
+    quantum_job: QuantumJob, wait: Callable[..., None], kwargs: dict[str, int]
+) -> None:
+    """A check that starts before the job ends and returns after the deadline is not the last."""
+    seconds = [0, 0, 0, 0, 1.5, 0] if "poll_interval" not in kwargs else [0, 1.5, 0]
+    with _FakeClock(quantum_job, seconds, ends_at=5.9) as clock:
+        wait(quantum_job, **kwargs)
+    assert clock.checks[-2:] == [5, 6.5]
 
 
 def test_wait_for_final_state_success(quantum_job):
