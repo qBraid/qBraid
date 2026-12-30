@@ -16,8 +16,10 @@
 Unit tests for QASM preprocessing functions
 
 """
+import math
 import re
 import textwrap
+from unittest.mock import patch
 
 import pytest
 from openqasm3.parser import parse
@@ -585,3 +587,11 @@ def test_branches_on_measurement_ignores_a_later_measurement():
         "OPENQASM 3.0;\nqubit[2] q;\nbit c = 1;\nif (c) { x q[1]; }\nc = measure q[0];\n"
     )
     assert not branches_on_measurement(program)
+
+
+@pytest.mark.parametrize("angle, value", [("0.25", "0.25"), ("pi/2", str(math.pi / 2))])
+def test_convert_qasm_pi_to_decimal_does_not_parse_a_bare_angle(angle, value):
+    """The IonQ conversion calls it for every angle, and starting the parser is slow."""
+    with patch("qbraid.passes.qasm.compat.parse") as parse:
+        assert convert_qasm_pi_to_decimal(angle) == value
+    parse.assert_not_called()
