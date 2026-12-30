@@ -250,8 +250,7 @@ def test_derive_program_type_alias_qbraid_meta():
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="Requires Python 3.10 or higher")
 def test_load_entrypoint_not_found():
     """Test error when trying to load a program type that is not found"""
-    with unittest.mock.patch("importlib.metadata.entry_points") as mock_entry_points:
-        mock_entry_points.return_value.select.return_value = []
+    with unittest.mock.patch("qbraid._entrypoints.find_entrypoint", side_effect=KeyError):
         with pytest.raises(QbraidError):
             program = random_circuit("qiskit")
             load_program(program)

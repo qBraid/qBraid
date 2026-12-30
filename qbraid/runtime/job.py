@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from time import sleep, time
+from collections.abc import Iterator
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Optional
+
+from qbraid._logging import logger
 
 from .enums import JobStatus
 from .exceptions import ResourceNotFoundError
@@ -29,6 +32,14 @@ from .exceptions import ResourceNotFoundError
 if TYPE_CHECKING:
     import qbraid.runtime
     from qbraid.runtime.result_data import ResultDataType
+
+
+def _extra_pauses(checked: float) -> Iterator[float]:
+    """Seconds to wait before each extra status check of a new job: 0.5, 1.5 and 3 seconds after
+    the first check ended, at ``checked``. One that is already due is left out."""
+    for due in (0.5, 1.5, 3):
+        if (pause := checked + due - monotonic()) > 0:
+            yield pause
 
 
 class QuantumJob(ABC):
@@ -72,23 +83,55 @@ class QuantumJob(ABC):
         self._cache_metadata["status"] = status
         return self._cache_metadata
 
+    def _ended_at_extra_check(self) -> bool | None:
+        """Whether the job has ended, or ``None`` when the check failed.
+
+        An extra check can only end a wait early. The regular check follows it and raises if
+        the problem is still there, so no error is lost.
+        """
+        try:
+            return self.is_terminal_state()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            logger.debug("Extra status check of job %s failed: %s", self.id, err)
+            return None
+
     def wait_for_final_state(self, timeout: Optional[int] = None, poll_interval: int = 5) -> None:
         """Poll the job status until it progresses to a final state.
+
+        With the default ``poll_interval``, and when the first query took under a second, the
+        job is also queried 0.5, 1.5 and 3 seconds after it, so that a short job is seen soon
+        after it ends. These extra queries never raise and never time out; one that fails ends
+        them. There are none when ``timeout`` runs out before the next regular query, which a
+        stalled one can hold up.
 
         Args:
             timeout: Seconds to wait for the job. If ``None``, wait indefinitely.
             poll_interval: Seconds between queries. Defaults to 5 seconds.
 
         Raises:
-            JobStateError: If the job does not reach a final state before the specified timeout.
+            TimeoutError: If the job does not reach a final state before the specified timeout.
 
         """
-        start_time = time()
+        start_time = monotonic()
         while not self.is_terminal_state():
-            elapsed_time = time() - start_time
-            if timeout is not None and elapsed_time >= timeout:
+            checked = monotonic()
+            if timeout is not None and checked - start_time >= timeout:
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            sleep(poll_interval)
+            pause: float = poll_interval
+            # Under a second after the start: only the first check, and a quick one.
+            if (
+                poll_interval == 5
+                and checked - start_time < 1
+                and (timeout is None or checked - start_time + poll_interval < timeout)
+            ):
+                for extra in _extra_pauses(checked):
+                    sleep(extra)
+                    if (ended := self._ended_at_extra_check()) is None:
+                        break
+                    if ended:
+                        return
+                pause = max(0.0, checked + poll_interval - monotonic())
+            sleep(pause)
 
     async def _wait_for_final_state(
         self, timeout: Optional[int] = None, poll_interval: int = 5
@@ -106,19 +149,34 @@ class QuantumJob(ABC):
         Args:
             timeout (Optional[int]): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (int): Seconds between queries. Defaults to 5.
+            poll_interval (int): Seconds between queries. Defaults to 5, with the extra
+                queries of :meth:`wait_for_final_state`.
 
         Raises:
             TimeoutError: If the job does not reach a terminal state before the specified timeout.
         """
-        start_time = time()
+        start_time = monotonic()
         # status() is synchronous for every provider and issues an HTTP request, so
         # calling it on the loop stalls every other coroutine for the round trip.
         while not await asyncio.to_thread(self.is_terminal_state):
-            elapsed_time = time() - start_time
-            if timeout is not None and elapsed_time >= timeout:
+            checked = monotonic()
+            if timeout is not None and checked - start_time >= timeout:
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            await asyncio.sleep(poll_interval)
+            pause: float = poll_interval
+            # Under a second after the start: only the first check, and a quick one.
+            if (
+                poll_interval == 5
+                and checked - start_time < 1
+                and (timeout is None or checked - start_time + poll_interval < timeout)
+            ):
+                for extra in _extra_pauses(checked):
+                    await asyncio.sleep(extra)
+                    if (ended := await asyncio.to_thread(self._ended_at_extra_check)) is None:
+                        break
+                    if ended:
+                        return
+                pause = max(0.0, checked + poll_interval - monotonic())
+            await asyncio.sleep(pause)
 
     async def async_result(
         self, timeout: Optional[int] = None, poll_interval: int = 5
@@ -132,7 +190,8 @@ class QuantumJob(ABC):
         Args:
             timeout (Optional[int]): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (int): Seconds between status checks. Defaults to 5.
+            poll_interval (int): Seconds between status checks. Defaults to 5, with the
+                extra checks of :meth:`wait_for_final_state`.
 
         Returns:
             Result[ResultDataType]: The result object associated with the job,

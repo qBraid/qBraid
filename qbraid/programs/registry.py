@@ -21,7 +21,7 @@ import sys
 import threading
 from typing import Any, Optional, Type, TypeVar, Union
 
-from qbraid._entrypoints import get_entrypoints
+from qbraid._entrypoints import find_entrypoint
 
 from ._import import _QPROGRAM_ALIASES, _QPROGRAM_REGISTRY, _QPROGRAM_TYPES, NATIVE_REGISTRY
 from .experiment import ExperimentType
@@ -218,11 +218,10 @@ def get_native_experiment_type(native_alias: str) -> ExperimentType:
     if native_alias in native_no_ep:
         return native_no_ep[native_alias]
 
-    entry_points = get_entrypoints(module)
-    entry_point = entry_points.get(native_alias)
-
-    if entry_point is None:
-        raise ValueError(f"Entry point '{native_alias}' not found in '{group}'.")
+    try:
+        entry_point = find_entrypoint(module, native_alias)
+    except KeyError as err:
+        raise ValueError(f"Entry point '{native_alias}' not found in '{group}'.") from err
 
     module_path = (
         entry_point.value.split(":")[0] if sys.version_info >= (3, 10) else entry_point.module_name
