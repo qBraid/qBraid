@@ -94,6 +94,19 @@ class QuantumJob(ABC):
         self._cache_metadata["status"] = status
         return self._cache_metadata
 
+    def _has_ended(self, extra: bool) -> bool:
+        """Check whether the job is in a final state.
+
+        An extra check that fails counts as not ended: the regular check that always follows
+        it raises if the problem is still there.
+        """
+        try:
+            return self.is_terminal_state()
+        except Exception:
+            if extra:
+                return False
+            raise
+
     def wait_for_final_state(
         self, timeout: int | None = None, poll_interval: float | None = None
     ) -> None:
@@ -111,7 +124,7 @@ class QuantumJob(ABC):
         start_time = time()
         pauses = _pauses(poll_interval, monotonic())
         extra = False
-        while not self.is_terminal_state():
+        while not self._has_ended(extra):
             elapsed_time = time() - start_time
             # Only a regular check may time out, so an extra one never ends the wait early.
             if not extra and timeout is not None and elapsed_time >= timeout:
@@ -146,7 +159,7 @@ class QuantumJob(ABC):
         extra = False
         # status() is synchronous for every provider and issues an HTTP request, so
         # calling it on the loop stalls every other coroutine for the round trip.
-        while not await asyncio.to_thread(self.is_terminal_state):
+        while not await asyncio.to_thread(self._has_ended, extra):
             elapsed_time = time() - start_time
             # Only a regular check may time out, so an extra one never ends the wait early.
             if not extra and timeout is not None and elapsed_time >= timeout:

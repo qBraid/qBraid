@@ -21,7 +21,7 @@ Unit tests for quantum jobs functions and data types
 import asyncio
 import time
 from collections.abc import Callable
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from qbraid_core.services.runtime.schemas import Result as CoreResult
@@ -379,6 +379,21 @@ def test_extra_checks_do_not_time_out(quantum_job: QuantumJob, wait: Callable[..
         with pytest.raises(TimeoutError):
             wait(quantum_job, timeout=2)
     assert clock.checks == [0, 0.5, 1.5, 3, 5]
+
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+def test_only_a_regular_check_may_fail(quantum_job: QuantumJob, wait: Callable[..., None]) -> None:
+    """A request that fails on an extra check is tried again by the regular one."""
+    with patch("qbraid.runtime.job.sleep"), patch("qbraid.runtime.job.asyncio.sleep", AsyncMock()):
+        answers = [False, ConnectionError, ConnectionError, ConnectionError, True]
+        with patch.object(quantum_job, "is_terminal_state", side_effect=answers) as check:
+            wait(quantum_job)
+        assert check.call_count == 5
+
+        answers = [False, False, False, False, ConnectionError]
+        with patch.object(quantum_job, "is_terminal_state", side_effect=answers):
+            with pytest.raises(ConnectionError):
+                wait(quantum_job)
 
 
 def test_wait_for_final_state_success(quantum_job):
