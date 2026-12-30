@@ -413,20 +413,24 @@ def simplify_arithmetic_expressions(qasm_str: str) -> str:
 def convert_qasm_pi_to_decimal(qasm: str) -> str:
     """Convert all instances of 'pi' in the QASM string to their decimal value."""
 
+    if "pi" not in qasm:
+        return qasm
+
     pattern = r"(?<![a-zA-Z])(\d*\.?\d*\s*[*/+-]\s*)?pi(\s*[*/+-]\s*\d*\.?\d*)?(?![a-zA-Z])"
 
     gate_defs = set()
 
-    try:
-        program = parse(qasm)
+    if ";" in qasm:  # a gate call needs one; a bare angle, such as "pi/2", is not parsed
+        try:
+            program = parse(qasm)
 
-        for statement in program.statements:
-            if isinstance(statement, QuantumGate):
-                name = statement.name.name
-                if "pi" in name:
-                    gate_defs.add(name)
-    except QASM3ParsingError as err:
-        logger.debug("Failed to parse QASM program for pi conversion: %s", err)
+            for statement in program.statements:
+                if isinstance(statement, QuantumGate):
+                    name = statement.name.name
+                    if "pi" in name:
+                        gate_defs.add(name)
+        except QASM3ParsingError as err:
+            logger.debug("Failed to parse QASM program for pi conversion: %s", err)
 
     def replace_with_decimal(match: re.Match) -> str:
         expr: str = match.group()
