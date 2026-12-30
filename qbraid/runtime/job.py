@@ -118,22 +118,23 @@ class QuantumJob(ABC):
                 first 5 seconds, then every 5 seconds.
 
         Raises:
-            JobStateError: If the job does not reach a final state before the specified timeout.
+            TimeoutError: If the job does not reach a final state before the specified timeout.
 
         """
-        start_time = time()
+        start_time = checked_at = time()
         pauses = _pauses(poll_interval, monotonic())
         extra = False
         while not self._has_ended(extra):
             elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early. The
-            # last answer may be from before the deadline, so ask once more.
+            # Only a regular check may time out, so an extra one never ends the wait early. When
+            # that check began before the deadline its answer may be out of date: ask once more.
             if not extra and timeout is not None and elapsed_time >= timeout:
-                if self._has_ended(extra=True):
+                if checked_at - start_time < timeout and self.is_terminal_state():
                     return
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause, extra = next(pauses)
             sleep(pause)
+            checked_at = time()
 
     async def _wait_for_final_state(
         self, timeout: int | None = None, poll_interval: float | None = None
@@ -157,21 +158,24 @@ class QuantumJob(ABC):
         Raises:
             TimeoutError: If the job does not reach a terminal state before the specified timeout.
         """
-        start_time = time()
+        start_time = checked_at = time()
         pauses = _pauses(poll_interval, monotonic())
         extra = False
         # status() is synchronous for every provider and issues an HTTP request, so
         # calling it on the loop stalls every other coroutine for the round trip.
         while not await asyncio.to_thread(self._has_ended, extra):
             elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early. The
-            # last answer may be from before the deadline, so ask once more.
+            # Only a regular check may time out, so an extra one never ends the wait early. When
+            # that check began before the deadline its answer may be out of date: ask once more.
             if not extra and timeout is not None and elapsed_time >= timeout:
-                if await asyncio.to_thread(self._has_ended, True):
+                if checked_at - start_time < timeout and await asyncio.to_thread(
+                    self.is_terminal_state
+                ):
                     return
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause, extra = next(pauses)
             await asyncio.sleep(pause)
+            checked_at = time()
 
     async def async_result(
         self, timeout: int | None = None, poll_interval: float | None = None

@@ -387,7 +387,7 @@ def test_extra_checks_do_not_time_out(quantum_job: QuantumJob, wait: Callable[..
     with _FakeClock(quantum_job, [0] * 9, ends_at=99) as clock:
         with pytest.raises(TimeoutError):
             wait(quantum_job, timeout=2)
-    assert clock.checks == [0, 0.5, 1.5, 3, 5, 5]
+    assert clock.checks == [0, 0.5, 1.5, 3, 5]
 
 
 @pytest.mark.parametrize("wait", [_wait, _async_result])
@@ -412,6 +412,14 @@ def test_a_job_that_ends_in_time_does_not_time_out(
     with _FakeClock(quantum_job, seconds, ends_at=5.9) as clock:
         wait(quantum_job, **kwargs)
     assert clock.checks[-2:] == [5, 6.5]
+
+    with _FakeClock(quantum_job, seconds, ends_at=5.9, failing={6.5}):
+        with pytest.raises(ConnectionError):
+            wait(quantum_job, **kwargs)
+
+    with _FakeClock(quantum_job, seconds, ends_at=99):
+        with pytest.raises(TimeoutError):
+            wait(quantum_job, **kwargs)
 
 
 def test_wait_for_final_state_success(quantum_job):
