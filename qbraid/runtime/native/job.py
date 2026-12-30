@@ -24,6 +24,8 @@ from qbraid_core.services.runtime import (
     QuantumRuntimeClient,
     QuantumRuntimeServiceRequestError,
 )
+from qbraid_core.services.runtime.schemas.enums import ExperimentType
+from qbraid_core.services.runtime.schemas.job import RuntimeJob
 from qbraid_core.services.runtime.schemas.result import BatchResult as CoreBatchResult
 from qbraid_core.services.runtime.schemas.result import Result as CoreResult
 
@@ -43,6 +45,10 @@ if TYPE_CHECKING:
 
 class QbraidJob(QuantumJob):
     """Class representing a qBraid job."""
+
+    # What result() needs of a completed job, from the poll that saw it complete: job QRN,
+    # device QRN and experiment type. On the class, so that jobs pickled without it still work.
+    _completed: tuple[str, str, ExperimentType] | None = None
 
     def __init__(
         self,
@@ -85,6 +91,8 @@ class QbraidJob(QuantumJob):
             if job_model.statusMsg is not None:
                 status.set_status_message(job_model.statusMsg)
             self._cache_metadata.update({**job_data, "status": status})
+            if status == JobStatus.COMPLETED:
+                self._completed = (job_model.jobQrn, job_model.deviceQrn, job_model.experimentType)
         return self._cache_metadata["status"]
 
     def program(self) -> Program | list[Program]:
@@ -186,7 +194,16 @@ class QbraidJob(QuantumJob):
         ``details["status_message"]`` carries the platform's reason when it gave one.
         """
         self.wait_for_final_state(timeout=timeout)
-        job_data = self.client.get_job(self.id)
+        if self._completed and self._completed[0] == self.id:
+            job_qrn, device_qrn, experiment_type = self._completed
+            job_data = RuntimeJob.model_construct(
+                jobQrn=job_qrn,
+                deviceQrn=device_qrn,
+                experimentType=experiment_type,
+                status=JobStatus.COMPLETED,
+            )
+        else:
+            job_data = self.client.get_job(self.id)
         success = job_data.status == JobStatus.COMPLETED
         num_circuits = job_data.numCircuits or 1
         failure_details = (
