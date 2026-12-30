@@ -196,7 +196,7 @@ class GroupJobSession:
         self._session_token: contextvars.Token | None = None
         self._on_complete_callback: Callable[[dict[str, Result]], None] | None = None
         self._on_complete_timeout: int | None = None
-        self._on_complete_poll_interval: int = 5
+        self._on_complete_poll_interval: float | None = None
 
     @property
     def client(self):
@@ -264,7 +264,7 @@ class GroupJobSession:
         self._jobs = []
         self._on_complete_callback = None
         self._on_complete_timeout = None
-        self._on_complete_poll_interval = 5
+        self._on_complete_poll_interval = None
 
         self._group_data = self.client.create_group(
             name=self._name,
@@ -351,7 +351,7 @@ class GroupJobSession:
     def results(
         self,
         timeout: int | None = None,
-        poll_interval: int = 5,
+        poll_interval: float | None = None,
     ) -> GroupResult:
         """Wait for all jobs to complete and return a GroupResult.
 
@@ -363,7 +363,8 @@ class GroupJobSession:
                 indefinitely. Note: this is applied per job, not across the
                 whole group, so with N jobs the total blocking time may
                 reach up to N * timeout seconds.
-            poll_interval: Seconds between status checks per job.
+            poll_interval: Seconds between status checks per job. ``None`` = a few checks in
+                the first 5 seconds, then every 5 seconds.
 
         Returns:
             GroupResult mapping jobQrn -> Result[ResultDataType].
@@ -403,7 +404,7 @@ class GroupJobSession:
         self,
         callback: Callable[[dict[str, Result]], None],
         timeout: int | None = None,
-        poll_interval: int = 5,
+        poll_interval: float | None = None,
     ) -> None:
         """Register a callback to run when all jobs complete.
 
@@ -427,7 +428,8 @@ class GroupJobSession:
             timeout: Max seconds to wait **per job** for terminal state.
                 ``None`` = indefinite. Applied per job, so total blocking
                 time may reach up to N * timeout seconds for N jobs.
-            poll_interval: Seconds between status polls per job.
+            poll_interval: Seconds between status polls per job. ``None`` = a few polls in
+                the first 5 seconds, then every 5 seconds.
 
         Example:
             >>> with GroupJobSession(name="sweep") as group:

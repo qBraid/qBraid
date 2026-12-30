@@ -291,6 +291,50 @@ async def test_async_result_timeout(quantum_job):
             await quantum_job.async_result(timeout=0.2, poll_interval=0.1)
 
 
+@pytest.mark.parametrize(
+    "poll_interval, check_seconds, expected",
+    [
+        (None, 0, [0, 0.5, 1.5, 3, 5, 10, 15]),
+        (None, 2, [0, 2.5, 5, 12, 19, 26, 33]),
+        (2, 0, [0, 2, 4, 6, 8, 10, 12]),
+        (60, 0, [0, 60, 120, 180, 240, 300, 360]),
+    ],
+    ids=["default", "default on a slow connection", "every 2 s", "every 60 s"],
+)
+@pytest.mark.parametrize("is_async", [False, True])
+def test_when_a_waiting_job_is_checked(
+    quantum_job, poll_interval, check_seconds, expected, is_async
+):
+    """Seconds, on a fake clock, at which each status check starts."""
+    now = 0.0
+    checks = []
+
+    def check():
+        nonlocal now
+        checks.append(now)
+        now += check_seconds
+        return len(checks) == len(expected)
+
+    def pause(seconds):
+        nonlocal now
+        now += seconds
+
+    async def async_pause(seconds):
+        pause(seconds)
+
+    with (
+        patch.object(quantum_job, "is_terminal_state", side_effect=check),
+        patch("qbraid.runtime.job.monotonic", lambda: now),
+        patch("qbraid.runtime.job.sleep", pause),
+        patch("qbraid.runtime.job.asyncio.sleep", async_pause),
+    ):
+        if is_async:
+            asyncio.run(quantum_job._wait_for_final_state(poll_interval=poll_interval))
+        else:
+            quantum_job.wait_for_final_state(poll_interval=poll_interval)
+    assert checks == expected
+
+
 def test_wait_for_final_state_success(quantum_job):
     """Mocking the status to change to a final state after some time"""
     with patch.object(quantum_job, "is_terminal_state", side_effect=[False, False, True]):
