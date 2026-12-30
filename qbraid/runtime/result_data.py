@@ -232,7 +232,7 @@ class GateModelResultData(ResultData):
 
         if isinstance(counts, list):
             shots = [sum(c.values()) for c in counts]
-            num_measured_qubits = [len(next(iter(c))) for c in counts]
+            num_measured_qubits = [len(next(iter(c), "")) for c in counts]
         else:
             shots = sum(counts.values())
             num_measured_qubits = len(next(iter(counts)))

@@ -174,6 +174,26 @@ class QbraidJob(QuantumJob):
 
         logger.info("Success. Current status: %s", status.name)
 
+    def _failed_batch_result(self, num_circuits: int) -> CoreBatchResult | None:
+        """Return the stored per-circuit results of a failed batch, or None if unavailable."""
+        try:
+            result = self.client.get_job_result(self.id)
+        except (QuantumRuntimeServiceRequestError, KeyError, ValueError) as err:
+            logger.warning(
+                "Could not retrieve results of failed batch job %s, so all of its circuits are "
+                "returned without data. Some may have completed; call result() again to retry. "
+                "Error: %r",
+                self.id,
+                err,
+            )
+            return None
+
+        # Results are matched to circuits by position, so a partial list can't be used.
+        if not isinstance(result, CoreBatchResult) or len(result.results) != num_circuits:
+            logger.warning("Unexpected result format for failed batch job %s", self.id)
+            return None
+        return result
+
     def result(
         self, timeout: int | None = None
     ) -> Result[ResultDataType] | BatchResult[ResultDataType]:
@@ -184,6 +204,11 @@ class QbraidJob(QuantumJob):
 
         A job that did not complete returns ``success=False`` with no data, and
         ``details["status_message"]`` carries the platform's reason when it gave one.
+
+        A batch job that failed because some of its circuits failed also returns
+        ``success=False``, but the circuits that completed keep their data. Check
+        ``success`` on each of ``BatchResult.results``: in the aggregate
+        ``BatchResult.data``, a failed circuit's counts are an empty dict.
         """
         self.wait_for_final_state(timeout=timeout)
         job_data = self.client.get_job(self.id)
@@ -195,9 +220,13 @@ class QbraidJob(QuantumJob):
             else {}
         )
 
+        raw_result: CoreResult | CoreBatchResult | None = None
         if success:
             raw_result = self.client.get_job_result(self.id)
-        else:
+        elif job_data.status == JobStatus.FAILED and num_circuits > 1:
+            raw_result = self._failed_batch_result(num_circuits)
+
+        if raw_result is None:
             empty = CoreResult(
                 status=job_data.status,
                 cost=job_data.cost,
@@ -216,16 +245,17 @@ class QbraidJob(QuantumJob):
 
         def _build_result(core_result: CoreResult) -> Result[ResultDataType]:
             data = ResultData.from_object(core_result, job_data.experimentType)
+            completed = core_result.status == JobStatus.COMPLETED
             return Result[ResultDataType](
                 device_id=job_data.deviceQrn,
                 job_id=job_data.jobQrn,
-                success=core_result.status == JobStatus.COMPLETED,
+                success=completed,
                 data=data,
                 time_stamps=core_result.timeStamps,
                 cost=core_result.cost,
                 status=core_result.status,
                 **data.extra,
-                **failure_details,
+                **({} if completed else failure_details),
             )
 
         if isinstance(raw_result, CoreBatchResult):
