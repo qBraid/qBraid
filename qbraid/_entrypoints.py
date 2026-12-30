@@ -17,6 +17,7 @@ Module used for loading entry points and other dynamic imports.
 
 """
 import importlib.metadata
+from functools import lru_cache
 from typing import Optional, Type
 
 from .exceptions import QbraidError
@@ -39,6 +40,28 @@ def get_entrypoints(module: str) -> dict[str, object]:
     return {ep.name: ep for ep in entry_points}
 
 
+@lru_cache(maxsize=1)
+def _builtin_programs() -> dict[str, object]:
+    """The program types that qBraid itself ships, read once per process."""
+    try:
+        entry_points = importlib.metadata.distribution("qbraid").entry_points
+    except importlib.metadata.PackageNotFoundError:
+        return {}
+    return {ep.name: ep for ep in entry_points.select(group="qbraid.programs")}
+
+
+def find_entrypoint(module: str, name: str) -> object:
+    """
+    Find one entry point by name, or raise ``KeyError``.
+
+    A program type that qBraid ships is found without reading the metadata of every
+    installed package. That is slow, and program types are looked up for each circuit.
+    """
+    if module == "programs" and name in _builtin_programs():
+        return _builtin_programs()[name]
+    return get_entrypoints(module)[name]
+
+
 def load_entrypoint(module: str, name: str) -> Optional[Type]:
     """
     Load an entrypoint given its module and name.
@@ -55,8 +78,7 @@ def load_entrypoint(module: str, name: str) -> Optional[Type]:
         QbraidError: If the specified entry point fails to load.
     """
     try:
-        entry_points = get_entrypoints(module)
-        entry_point = entry_points[name]
+        entry_point = find_entrypoint(module, name)
         return entry_point.load()
     except KeyError as err:
         raise ValueError(f"Entrypoint '{name}' not found in module '{module}'.") from err

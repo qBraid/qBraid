@@ -24,6 +24,7 @@ import qbraid
 from qbraid._entrypoints import get_entrypoints, load_entrypoint
 from qbraid.exceptions import QbraidError
 from qbraid.programs._import import _dynamic_importer
+from qbraid.programs.registry import get_native_experiment_type
 
 
 def test_load_entrypoint_success():
@@ -87,6 +88,37 @@ def test_get_entrypoints_with_new_python_version(mock_importlib_eps):
     assert result == {"qasm2": mock_entry_point}
 
     mock_importlib_eps.return_value.select.assert_called_once_with(group="qbraid.programs")
+
+
+def test_a_program_type_that_qbraid_ships_needs_no_package_scan():
+    """Looked up for each circuit, so it must not read every installed package."""
+    with patch("importlib.metadata.entry_points", side_effect=AssertionError("scanned")):
+        assert load_entrypoint("programs", "qasm3").__name__ == "OpenQasm3Program"
+        assert get_native_experiment_type("qasm3").value == "gate_model"
+
+
+def test_a_plugin_installed_while_running_is_found(tmp_path, monkeypatch):
+    """Only qBraid's own entry points are kept; a plugin's are read on each lookup."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    before = get_entrypoints("programs")
+    assert "runtime_plugin_demo" not in before
+
+    dist_info = tmp_path / "runtime_plugin_demo-0.1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: runtime-plugin-demo\nVersion: 0.1.0\n",
+        encoding="utf-8",
+    )
+    (dist_info / "entry_points.txt").write_text(
+        "[qbraid.programs]\n"
+        "runtime_plugin_demo = qbraid.programs.gate_model.qasm2:OpenQasm2Program\n",
+        encoding="utf-8",
+    )
+
+    after = get_entrypoints("programs")
+    assert "runtime_plugin_demo" in after
+    assert load_entrypoint("programs", "runtime_plugin_demo").__name__ == "OpenQasm2Program"
 
 
 @pytest.mark.parametrize("module_name", list(qbraid._lazy.keys()))
