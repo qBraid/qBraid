@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from itertools import repeat
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -33,20 +32,25 @@ if TYPE_CHECKING:
     from qbraid.runtime.result_data import ResultDataType
 
 
-def _pauses(poll_interval: Optional[float]) -> Iterator[float]:
-    """Seconds to wait before each new status check.
+def _pauses(
+    poll_interval: float | None, first_check_started: float
+) -> Iterator[tuple[float, bool]]:
+    """Seconds to wait before each new status check, and whether that check is an extra one.
 
-    By default a short job is seen soon after it ends: new checks 0.5, 1.5, 3 and 5 seconds
-    after the first, then every 5 seconds. One that is overdue when the check before it returns
-    is skipped, so checks never run back to back on a slow connection.
+    By default checks run every 5 seconds, with extra ones 0.5, 1.5 and 3 seconds after the
+    first so that a short job is seen soon after it ends. When the first check took a second or
+    more there are no extra ones, since a slow one would hold up the regular check.
     """
     if poll_interval is None:
         start = monotonic()
-        for due in (0.5, 1.5, 3, 5):
-            if (pause := start + due - monotonic()) > 0:
-                yield pause
+        if start - first_check_started < 1:
+            for due in (0.5, 1.5, 3):
+                if (pause := start + due - monotonic()) > 0:
+                    yield pause, True
+        yield max(0, start + 5 - monotonic()), False
         poll_interval = 5
-    yield from repeat(poll_interval)
+    while True:
+        yield poll_interval, False
 
 
 class QuantumJob(ABC):
@@ -91,7 +95,7 @@ class QuantumJob(ABC):
         return self._cache_metadata
 
     def wait_for_final_state(
-        self, timeout: Optional[int] = None, poll_interval: Optional[float] = None
+        self, timeout: int | None = None, poll_interval: float | None = None
     ) -> None:
         """Poll the job status until it progresses to a final state.
 
@@ -105,15 +109,18 @@ class QuantumJob(ABC):
 
         """
         start_time = time()
-        pauses = _pauses(poll_interval)
+        pauses = _pauses(poll_interval, monotonic())
+        extra = False
         while not self.is_terminal_state():
             elapsed_time = time() - start_time
-            if timeout is not None and elapsed_time >= timeout:
+            # Only a regular check may time out, so an extra one never ends the wait early.
+            if not extra and timeout is not None and elapsed_time >= timeout:
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            sleep(next(pauses))
+            pause, extra = next(pauses)
+            sleep(pause)
 
     async def _wait_for_final_state(
-        self, timeout: Optional[int] = None, poll_interval: Optional[float] = None
+        self, timeout: int | None = None, poll_interval: float | None = None
     ) -> None:
         """Asynchronously wait for the job to reach a terminal state (e.g., COMPLETED, FAILED).
 
@@ -126,26 +133,29 @@ class QuantumJob(ABC):
         overriding this method.
 
         Args:
-            timeout (Optional[int]): Maximum number of seconds to wait for the job.
+            timeout (int | None): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (Optional[float]): Seconds between queries. If None, checks a few
+            poll_interval (float | None): Seconds between queries. If None, checks a few
                 times in the first 5 seconds, then every 5 seconds.
 
         Raises:
             TimeoutError: If the job does not reach a terminal state before the specified timeout.
         """
         start_time = time()
-        pauses = _pauses(poll_interval)
+        pauses = _pauses(poll_interval, monotonic())
+        extra = False
         # status() is synchronous for every provider and issues an HTTP request, so
         # calling it on the loop stalls every other coroutine for the round trip.
         while not await asyncio.to_thread(self.is_terminal_state):
             elapsed_time = time() - start_time
-            if timeout is not None and elapsed_time >= timeout:
+            # Only a regular check may time out, so an extra one never ends the wait early.
+            if not extra and timeout is not None and elapsed_time >= timeout:
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            await asyncio.sleep(next(pauses))
+            pause, extra = next(pauses)
+            await asyncio.sleep(pause)
 
     async def async_result(
-        self, timeout: Optional[int] = None, poll_interval: Optional[float] = None
+        self, timeout: int | None = None, poll_interval: float | None = None
     ) -> qbraid.runtime.Result[ResultDataType]:
         """Asynchronously wait for the job to reach a final state and return the result.
 
@@ -154,9 +164,9 @@ class QuantumJob(ABC):
         making it suitable for integration in async applications and pipelines.
 
         Args:
-            timeout (Optional[int]): Maximum number of seconds to wait for the job.
+            timeout (int | None): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (Optional[float]): Seconds between status checks. If None, checks a
+            poll_interval (float | None): Seconds between status checks. If None, checks a
                 few times in the first 5 seconds, then every 5 seconds.
 
         Returns:

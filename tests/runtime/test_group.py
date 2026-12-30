@@ -412,6 +412,18 @@ class TestResults:
             job.wait_for_final_state.assert_called_once_with(timeout=10, poll_interval=1)
             job.result.assert_called_once()
 
+    def test_results_leaves_the_schedule_to_the_job(self) -> None:
+        """Without a poll_interval, results() and the callback use the job's own schedule."""
+        job = _make_mock_job("j1")
+        with GroupJobSession(client=MockClient()) as group:
+            group._register_job(job)
+            group.on_all_complete(lambda r: None)
+        group.results()
+        assert [call.kwargs["poll_interval"] for call in job.wait_for_final_state.mock_calls] == [
+            None,
+            None,
+        ]
+
     def test_results_empty_group(self):
         """Verify results() returns an empty GroupResult for groups with no jobs."""
         client = MockClient()

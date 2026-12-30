@@ -20,6 +20,7 @@ Unit tests for quantum jobs functions and data types
 """
 import asyncio
 import time
+from collections.abc import Callable
 from unittest.mock import patch
 
 import pytest
@@ -291,48 +292,93 @@ async def test_async_result_timeout(quantum_job):
             await quantum_job.async_result(timeout=0.2, poll_interval=0.1)
 
 
+class _FakeClock:
+    """A clock that moves only when a job is checked or a wait sleeps."""
+
+    def __init__(self, job: QuantumJob, check_seconds: list[float], ends_at: float) -> None:
+        self.now = 0.0
+        self.checks = []
+        self._seconds = iter(check_seconds)
+        self._ends_at = ends_at
+        self._patches = [
+            patch.object(job, "is_terminal_state", side_effect=self._check),
+            patch("qbraid.runtime.job.monotonic", lambda: self.now),
+            patch("qbraid.runtime.job.time", lambda: self.now),
+            patch("qbraid.runtime.job.sleep", self._sleep),
+            patch("qbraid.runtime.job.asyncio.sleep", self._async_sleep),
+        ]
+
+    def _check(self) -> bool:
+        """Answer with the job's state at the start of the check."""
+        self.checks.append(self.now)
+        ended = self.now >= self._ends_at
+        self.now += next(self._seconds)
+        return ended
+
+    def _sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def _async_sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def __enter__(self) -> "_FakeClock":
+        for each in self._patches:
+            each.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        for each in self._patches:
+            each.stop()
+
+
+def _wait(job: QuantumJob, **kwargs: int) -> None:
+    """Wait in the calling thread."""
+    job.wait_for_final_state(**kwargs)
+
+
+def _async_result(job: QuantumJob, **kwargs: int) -> None:
+    """Wait through the public async method."""
+    with patch.object(job, "result", return_value="done"):
+        assert asyncio.run(job.async_result(**kwargs)) == "done"
+
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
 @pytest.mark.parametrize(
-    "poll_interval, check_seconds, expected",
+    "kwargs, check_seconds, expected",
     [
-        (None, 0, [0, 0.5, 1.5, 3, 5, 10, 15]),
-        (None, 2, [0, 2.5, 5, 12, 19, 26, 33]),
-        (2, 0, [0, 2, 4, 6, 8, 10, 12]),
-        (60, 0, [0, 60, 120, 180, 240, 300, 360]),
+        ({}, [0] * 7, [0, 0.5, 1.5, 3, 5, 10, 15]),
+        ({}, [0.25] * 7, [0, 0.75, 1.75, 3.25, 5.25, 10.5, 15.75]),
+        ({}, [2] * 4, [0, 7, 14, 21]),
+        ({}, [0, 6, 0, 0], [0, 0.5, 6.5, 11.5]),
+        ({"poll_interval": 2}, [0] * 5, [0, 2, 4, 6, 8]),
+        ({"poll_interval": 60}, [0] * 3, [0, 60, 120]),
     ],
-    ids=["default", "default on a slow connection", "every 2 s", "every 60 s"],
+    ids=["default", "0.25 s a check", "slow connection", "one stalled check", "2 s", "60 s"],
 )
-@pytest.mark.parametrize("is_async", [False, True])
 def test_when_a_waiting_job_is_checked(
-    quantum_job, poll_interval, check_seconds, expected, is_async
-):
-    """Seconds, on a fake clock, at which each status check starts."""
-    now = 0.0
-    checks = []
+    quantum_job: QuantumJob,
+    wait: Callable[..., None],
+    kwargs: dict[str, int],
+    check_seconds: list[float],
+    expected: list[float],
+) -> None:
+    """Seconds at which each status check starts, until the job ends at the last one."""
+    with _FakeClock(quantum_job, check_seconds, expected[-1]) as clock:
+        wait(quantum_job, **kwargs)
+    assert clock.checks == expected
 
-    def check():
-        nonlocal now
-        checks.append(now)
-        now += check_seconds
-        return len(checks) == len(expected)
 
-    def pause(seconds):
-        nonlocal now
-        now += seconds
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+def test_extra_checks_do_not_time_out(quantum_job: QuantumJob, wait: Callable[..., None]) -> None:
+    """An extra check that stalls past the timeout still leaves the regular one to run."""
+    with _FakeClock(quantum_job, [0.1, 0.1, 0.1, 5, 0.1], ends_at=4) as clock:
+        wait(quantum_job, timeout=6)
+    assert clock.checks[-1] > 6
 
-    async def async_pause(seconds):
-        pause(seconds)
-
-    with (
-        patch.object(quantum_job, "is_terminal_state", side_effect=check),
-        patch("qbraid.runtime.job.monotonic", lambda: now),
-        patch("qbraid.runtime.job.sleep", pause),
-        patch("qbraid.runtime.job.asyncio.sleep", async_pause),
-    ):
-        if is_async:
-            asyncio.run(quantum_job._wait_for_final_state(poll_interval=poll_interval))
-        else:
-            quantum_job.wait_for_final_state(poll_interval=poll_interval)
-    assert checks == expected
+    with _FakeClock(quantum_job, [0] * 9, ends_at=99) as clock:
+        with pytest.raises(TimeoutError):
+            wait(quantum_job, timeout=2)
+    assert clock.checks == [0, 0.5, 1.5, 3, 5]
 
 
 def test_wait_for_final_state_success(quantum_job):
