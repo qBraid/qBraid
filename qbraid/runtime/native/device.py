@@ -21,19 +21,13 @@ Module defining QbraidDevice class
 
 from __future__ import annotations
 
-import contextlib
 import math
-import warnings
-from collections import deque
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextvars import ContextVar, copy_context
+from contextvars import ContextVar
 from functools import cached_property
-from threading import Lock
 from typing import TYPE_CHECKING, Any, overload
 
-from qbraid_core.services.runtime import QuantumRuntimeClient, QuantumRuntimeServiceRequestError
-from qbraid_core.services.runtime.schemas import DevicePricing, JobRequest, Program
+from qbraid_core.services.runtime import QuantumRuntimeClient
+from qbraid_core.services.runtime.schemas import JobRequest, Program
 
 from qbraid._caching import cached_method
 from qbraid._logging import logger
@@ -68,72 +62,6 @@ def _program_type_alias(program: Any) -> str | None:
 _RUN_INPUT_TYPES: ContextVar[tuple[QbraidDevice, list[str | None]] | None] = ContextVar(
     "qbraid_native_run_input_types", default=None
 )
-
-# Requests submit() has under way at once for a list of free jobs. Must stay below the ten
-# connections that the client's HTTP session keeps open.
-_MAX_REQUESTS_AT_ONCE = 4
-# Lists sent side by side take turns, so that each can put the warning filters back.
-_SIDE_BY_SIDE = Lock()
-
-
-def _costs_nothing(pricing: object) -> bool:
-    return (
-        isinstance(pricing, DevicePricing)
-        and pricing.perTask == pricing.perShot == pricing.perMinute == 0
-    )
-
-
-def _send_side_by_side(send: Callable[[int], None], count: int) -> bool:
-    """Call ``send`` with each index below ``count``, a few calls at a time, in threads.
-
-    Call ``i`` starts once every call up to ``i - 4`` has returned, so when a call raises, at
-    most three later ones were made. Then no new call starts, the calls under way are waited
-    for, and the error of the earliest failed call is raised. Ctrl-C does the same, however
-    often it is pressed, so that no call ends after this function.
-
-    Returns ``False``, with no call made, where no thread can start.
-    """
-    begun: list[int] = []
-
-    def call(index: int) -> None:
-        begun.append(index)
-        send(index)
-
-    def finish(future: Future[None]) -> None:
-        while wait([future], timeout=0.5).not_done:
-            pass  # Windows delivers Ctrl-C only between waits
-        future.result()
-
-    under_way: deque[Future[None]] = deque()
-    pool = ThreadPoolExecutor(_MAX_REQUESTS_AT_ONCE)
-    interrupt: KeyboardInterrupt | None = None
-    try:
-        # The session changes the warning filters during each request, which is not
-        # thread-safe, so put them back once all calls are done.
-        with _SIDE_BY_SIDE, warnings.catch_warnings():
-            try:
-                for index in range(count):
-                    if len(under_way) == _MAX_REQUESTS_AT_ONCE:
-                        finish(under_way.popleft())
-                    if any(future.done() and future.exception() for future in under_way):
-                        break  # raised below, once the calls before it are done
-                    under_way.append(pool.submit(copy_context().run, call, index))
-                while under_way:
-                    finish(under_way.popleft())
-            finally:
-                while True:
-                    try:
-                        pool.shutdown(cancel_futures=True)  # a call not begun never will
-                        break
-                    except KeyboardInterrupt as err:
-                        interrupt = err
-                if interrupt is not None:
-                    raise interrupt
-    except RuntimeError:
-        if begun:
-            raise
-        return False  # Pyodide, or an interpreter that is exiting
-    return True
 
 
 class QbraidDevice(QuantumDevice):
@@ -398,17 +326,6 @@ class QbraidDevice(QuantumDevice):
         automatically included in the job request and submitted jobs
         are registered with the session.
 
-        A list of programs is sent one request after the other, and the jobs are returned in
-        the order of the programs. If a request fails, or on Ctrl-C, the rest is not sent and
-        the exception gets a ``submitted_jobs`` attribute: a list with the job QRN, or
-        ``None``, of each program. ``None`` can still mean a job when a request got no answer.
-
-        For a simulator that is free of charge, and when ``compression`` is not requested, up
-        to four requests are under way at once. The price is read again before each such
-        list. A request starts only when all but the three before it were answered, so at
-        most three jobs after a failed one exist. Requests under way are waited for before
-        the exception is raised, also when Ctrl-C is pressed again.
-
         Args:
             run_input: A single program or a list of programs to submit to the device.
             shots: The number of shots to run the program(s).
@@ -478,53 +395,12 @@ class QbraidDevice(QuantumDevice):
                 )
             )
 
-        client = self.client
-        qrns: list[str | None] = [None] * len(job_requests)
+        jobs = []
+        for job_request in job_requests:
+            job_data = self.client.create_job(job_request)
+            job = QbraidJob(job_id=job_data.jobQrn, device=self, client=self.client)
+            jobs.append(job)
+            if session is not None:
+                session._register_job(job)
 
-        def create(index: int) -> None:
-            qrns[index] = client.create_job(job_requests[index]).jobQrn
-
-        try:
-            try:
-                side_by_side = len(qrns) > 1 and self._is_free(runtime_options)
-                if not (side_by_side and _send_side_by_side(create, len(qrns))):
-                    for index in range(len(qrns)):
-                        create(index)
-            finally:
-                jobs = [QbraidJob(qrn, device=self, client=client) for qrn in qrns if qrn]
-                if session is not None:
-                    for job in jobs:
-                        session._register_job(job)
-        except BaseException as err:
-            if len(qrns) > 1:
-                if created := [qrn for qrn in qrns if qrn]:
-                    logger.warning(
-                        "Submission stopped: %d of %d jobs were created: %s",
-                        len(created),
-                        len(qrns),
-                        ", ".join(created),
-                    )
-                with contextlib.suppress(Exception):  # an exception that takes no attributes
-                    err.submitted_jobs = qrns  # type: ignore[attr-defined]
-            raise
         return jobs[0] if is_single_input else jobs
-
-    def _is_free(self, runtime_options: dict[str, Any]) -> bool:
-        """Whether a job on this simulator costs nothing now, so a list may go side by side.
-
-        The API checks the balance of each request on its own, so paid requests sent side by
-        side could together spend more than the balance. A device that was free when it was
-        loaded may have a price by now, so the price is read again. A read that fails counts
-        as not free.
-        """
-        if (
-            self.simulator is not True
-            or "compression" in runtime_options  # billed on its own
-            or not _costs_nothing(self.profile.get("pricing"))
-        ):
-            return False
-        try:
-            return _costs_nothing(self.client.get_device(self.id).pricing)
-        except QuantumRuntimeServiceRequestError as err:
-            logger.debug("Sending one by one, the price of %s is unknown: %s", self.id, err)
-            return False
