@@ -21,19 +21,23 @@ Module defining QbraidDevice class
 
 from __future__ import annotations
 
+import contextlib
 import math
-from contextvars import ContextVar
+import warnings
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar, copy_context
 from functools import cached_property
+from threading import Event
 from typing import TYPE_CHECKING, Any, overload
 
 from qbraid_core.services.runtime import QuantumRuntimeClient
-from qbraid_core.services.runtime.schemas import JobRequest, Program
+from qbraid_core.services.runtime.schemas import DevicePricing, JobRequest, Program
 
 from qbraid._caching import cached_method
 from qbraid._logging import logger
 from qbraid.programs import ExperimentType, get_program_type_alias, load_program
 from qbraid.runtime.device import QuantumDevice
-from qbraid.runtime.group import get_active_group, get_active_group_session
+from qbraid.runtime.group import GroupJobSession, get_active_group, get_active_group_session
 from qbraid.runtime.noise import NoiseModel
 
 from .calibrations import best_chain, edge_costs, qubit_costs
@@ -62,6 +66,10 @@ def _program_type_alias(program: Any) -> str | None:
 _RUN_INPUT_TYPES: ContextVar[tuple[QbraidDevice, list[str | None]] | None] = ContextVar(
     "qbraid_native_run_input_types", default=None
 )
+
+# Requests submit() has under way at once for a list of free jobs. Must stay below the ten
+# connections that the client's HTTP session keeps open.
+_MAX_REQUESTS_AT_ONCE = 4
 
 
 class QbraidDevice(QuantumDevice):
@@ -326,6 +334,15 @@ class QbraidDevice(QuantumDevice):
         automatically included in the job request and submitted jobs
         are registered with the session.
 
+        A list of programs is sent one request after the other. For a simulator that was free
+        of charge when it was loaded, and when ``compression`` is not requested, a few requests are
+        under way at once instead. The jobs are returned in the order of the programs. If
+        such a request fails, or on Ctrl-C, the rest is not sent, requests under way are
+        waited for, and the exception gets a ``submitted_jobs`` attribute: a list with the
+        job QRN, or ``None``, of each program. ``None`` can still mean a job when a request
+        got no answer, or when a second Ctrl-C ended the wait: requests then under way
+        finish in the background, and the list is filled in as they do.
+
         Args:
             run_input: A single program or a list of programs to submit to the device.
             shots: The number of shots to run the program(s).
@@ -395,6 +412,11 @@ class QbraidDevice(QuantumDevice):
                 )
             )
 
+        if len(job_requests) > 1 and self._is_free(runtime_options):
+            free_jobs = self._create_free_jobs(job_requests, session)
+            if free_jobs is not None:
+                return free_jobs
+
         jobs = []
         for job_request in job_requests:
             job_data = self.client.create_job(job_request)
@@ -404,3 +426,79 @@ class QbraidDevice(QuantumDevice):
                 session._register_job(job)
 
         return jobs[0] if is_single_input else jobs
+
+    def _is_free(self, runtime_options: dict[str, Any]) -> bool:
+        """Whether this is a simulator whose jobs cost nothing, by the pricing it was loaded with.
+
+        The API checks the balance of each request on its own, so paid requests sent side by
+        side could together spend more than the balance.
+        """
+        pricing = self.profile.get("pricing")
+        return (
+            self.simulator is True
+            and isinstance(pricing, DevicePricing)
+            and pricing.perTask == pricing.perShot == pricing.perMinute == 0
+            and "compression" not in runtime_options  # billed on its own
+        )
+
+    def _create_free_jobs(
+        self, job_requests: list[JobRequest], session: GroupJobSession | None
+    ) -> list[QbraidJob] | None:
+        """Create one job per request, a few at a time, as :meth:`submit` describes.
+
+        Returns ``None``, with nothing sent, where no thread can start.
+        """
+        client = self.client
+        qrns: list[str | None] = [None] * len(job_requests)
+
+        started, stop = Event(), Event()
+
+        def create(index: int) -> None:
+            started.set()  # before looking at stop, see the fallback below
+            if stop.is_set():
+                return
+            try:
+                qrns[index] = client.create_job(job_requests[index]).jobQrn
+            except BaseException:
+                stop.set()
+                raise
+
+        futures: list[Future[None]] = []
+        pool = ThreadPoolExecutor(_MAX_REQUESTS_AT_ONCE)
+        try:
+            try:
+                # The session changes the warning filters during each request, which is not
+                # thread-safe, so put them back once all requests are done.
+                with warnings.catch_warnings():
+                    try:
+                        for index in range(len(job_requests)):
+                            futures.append(pool.submit(copy_context().run, create, index))
+                        while wait(futures, timeout=0.5).not_done:
+                            pass  # Windows delivers Ctrl-C only between waits
+                    finally:
+                        stop.set()
+                        pool.shutdown()  # waits for requests under way
+            finally:
+                jobs = [QbraidJob(qrn, device=self, client=client) for qrn in qrns if qrn]
+                if session is not None:
+                    for job in jobs:
+                        session._register_job(job)
+            for future in futures:
+                future.result()  # raises the error of the first program that failed
+        except BaseException as err:
+            if isinstance(err, RuntimeError) and stop.is_set() and not started.is_set():
+                # Pyodide, or an interpreter that is exiting. With stop set, nothing was sent
+                # and a worker that starts now sends nothing either.
+                return None
+            created = [qrn for qrn in qrns if qrn]
+            if created:
+                logger.warning(
+                    "Submission stopped: %d of %d jobs were created: %s",
+                    len(created),
+                    len(qrns),
+                    ", ".join(created),
+                )
+            with contextlib.suppress(Exception):  # an exception that takes no attributes
+                err.submitted_jobs = qrns  # type: ignore[attr-defined]
+            raise
+        return jobs
