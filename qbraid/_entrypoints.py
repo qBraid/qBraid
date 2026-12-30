@@ -41,25 +41,25 @@ def get_entrypoints(module: str) -> dict[str, object]:
 
 
 @lru_cache(maxsize=1)
-def _builtin_programs() -> dict[str, object]:
-    """The program types that qBraid itself ships, read once per process."""
+def _builtin_entrypoints() -> dict[tuple[str, str], object]:
+    """The entry points that qBraid itself ships, by group and name, read once per process."""
     try:
         entry_points = importlib.metadata.distribution("qbraid").entry_points
     except importlib.metadata.PackageNotFoundError:
         return {}
-    return {ep.name: ep for ep in entry_points.select(group="qbraid.programs")}
+    return {(ep.group, ep.name): ep for ep in entry_points}
 
 
 def find_entrypoint(module: str, name: str) -> object:
     """
     Find one entry point by name, or raise ``KeyError``.
 
-    A program type that qBraid ships is found without reading the metadata of every
-    installed package. That is slow, and program types are looked up for each circuit.
+    A name that qBraid ships is found without reading the metadata of every installed
+    package, which is slow, and is always qBraid's own. Any other name is looked up on each
+    call, so that a plugin installed while the program runs is found.
     """
-    if module == "programs" and name in _builtin_programs():
-        return _builtin_programs()[name]
-    return get_entrypoints(module)[name]
+    builtin = _builtin_entrypoints().get((f"qbraid.{module}", name))
+    return builtin if builtin is not None else get_entrypoints(module)[name]
 
 
 def load_entrypoint(module: str, name: str) -> Optional[Type]:

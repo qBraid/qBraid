@@ -20,9 +20,13 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
-from time import monotonic, sleep, time
+from collections.abc import Generator
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Optional
+
+import requests
+
+from qbraid._logging import logger
 
 from .enums import JobStatus
 from .exceptions import ResourceNotFoundError
@@ -32,25 +36,75 @@ if TYPE_CHECKING:
     from qbraid.runtime.result_data import ResultDataType
 
 
-def _pauses(
-    poll_interval: float | None, first_check_started: float
-) -> Iterator[tuple[float, bool]]:
-    """Seconds to wait before each new status check, and whether that check is an extra one.
+def _is_temporary(err: BaseException | None) -> bool:
+    """Whether a status check failed for a reason that may be gone at the next one: a rate
+    limit, a server error, or no answer at all (timeout, lost connection)."""
+    status = getattr(err, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    while err is not None:
+        if isinstance(
+            err, (ConnectionError, TimeoutError, requests.ConnectionError, requests.Timeout)
+        ):
+            return True
+        err = err.__cause__
+    return False
+
+
+def _wait_plan(
+    job_id: str | int, timeout: float | None, poll_interval: float | None
+) -> Generator[float, bool, None]:
+    """The schedule of every wait for a final state, on the monotonic clock.
+
+    Yields the seconds to pause before each status check. The caller sends back what the check
+    answered, or throws what it raised, and the plan returns once the job has ended.
 
     By default checks run every 5 seconds, with extra ones 0.5, 1.5 and 3 seconds after the
     first so that a short job is seen soon after it ends. When the first check took a second or
-    more there are no extra ones, since a slow one would hold up the regular check.
+    more there are no extra ones, since a slow one would hold up the regular check. Only a
+    regular check may time out, so an extra one never ends the wait early.
     """
-    if poll_interval is None:
-        start = monotonic()
-        if start - first_check_started < 1:
-            for due in (0.5, 1.5, 3):
-                if (pause := start + due - monotonic()) > 0:
-                    yield pause, True
-        yield max(0, start + 5 - monotonic()), False
-        poll_interval = 5
+    timed_out = f"Timeout while waiting for job {job_id}."
+    start = monotonic()
+    pause, first = 0.0, True
     while True:
-        yield poll_interval, False
+        due = monotonic() + pause
+        if (yield pause):
+            return
+        now = monotonic()
+        if timeout is not None and now - start >= timeout:
+            # A check that was due before the deadline may be out of date: ask once more.
+            if due - start < timeout:
+                try:
+                    if (yield 0):
+                        return
+                except Exception as err:
+                    raise TimeoutError(timed_out) from err
+            raise TimeoutError(timed_out)
+        pause = 5 if poll_interval is None else poll_interval
+        if first and poll_interval is None and now - start < 1:
+            for extra in (0.5, 1.5, 3):
+                if (until := now + extra - monotonic()) <= 0:
+                    continue
+                try:
+                    if (yield until):
+                        return
+                except Exception as err:
+                    if _is_temporary(err):
+                        # The regular check raises if the problem is still there.
+                        logger.debug("Extra status check of job %s failed: %s", job_id, err)
+                        break
+                    raise
+            pause = max(0.0, now + 5 - monotonic())
+        first = False
+
+
+def _next_pause(plan: Generator[float, bool, None], check: bool | Exception) -> float | None:
+    """Give a wait plan the outcome of a status check. Returns its next pause, or ``None``."""
+    try:
+        return plan.throw(check) if isinstance(check, Exception) else plan.send(check)
+    except StopIteration:
+        return None
 
 
 class QuantumJob(ABC):
@@ -94,18 +148,12 @@ class QuantumJob(ABC):
         self._cache_metadata["status"] = status
         return self._cache_metadata
 
-    def _has_ended(self, extra: bool) -> bool:
-        """Check whether the job is in a final state.
-
-        An extra check that fails counts as not ended: the regular check that always follows
-        it raises if the problem is still there.
-        """
+    def _check(self) -> bool | Exception:
+        """Whether the job has ended, or what the status check raised, for a wait plan."""
         try:
             return self.is_terminal_state()
-        except Exception:
-            if extra:
-                return False
-            raise
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            return err
 
     def wait_for_final_state(
         self, timeout: int | None = None, poll_interval: float | None = None
@@ -114,27 +162,19 @@ class QuantumJob(ABC):
 
         Args:
             timeout: Seconds to wait for the job. If ``None``, wait indefinitely.
-            poll_interval: Seconds between queries. If ``None``, checks a few times in the
-                first 5 seconds, then every 5 seconds.
+            poll_interval: Seconds between queries. If ``None``, every 5 seconds, with extra
+                queries 0.5, 1.5 and 3 seconds after the first when that one took under a
+                second. An extra query that fails for a temporary reason, such as a rate
+                limit or a lost connection, is ignored: the regular one follows.
 
         Raises:
             TimeoutError: If the job does not reach a final state before the specified timeout.
 
         """
-        start_time = checked_at = time()
-        pauses = _pauses(poll_interval, monotonic())
-        extra = False
-        while not self._has_ended(extra):
-            elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early. When
-            # that check began before the deadline its answer may be out of date: ask once more.
-            if not extra and timeout is not None and elapsed_time >= timeout:
-                if checked_at - start_time < timeout and self.is_terminal_state():
-                    return
-                raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            pause, extra = next(pauses)
+        plan = _wait_plan(self.id, timeout, poll_interval)
+        next(plan)
+        while (pause := _next_pause(plan, self._check())) is not None:
             sleep(pause)
-            checked_at = time()
 
     async def _wait_for_final_state(
         self, timeout: int | None = None, poll_interval: float | None = None
@@ -152,30 +192,18 @@ class QuantumJob(ABC):
         Args:
             timeout (int | None): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (float | None): Seconds between queries. If None, checks a few
-                times in the first 5 seconds, then every 5 seconds.
+            poll_interval (float | None): Seconds between queries. If None, the schedule
+                of :meth:`wait_for_final_state`.
 
         Raises:
             TimeoutError: If the job does not reach a terminal state before the specified timeout.
         """
-        start_time = checked_at = time()
-        pauses = _pauses(poll_interval, monotonic())
-        extra = False
+        plan = _wait_plan(self.id, timeout, poll_interval)
+        next(plan)
         # status() is synchronous for every provider and issues an HTTP request, so
         # calling it on the loop stalls every other coroutine for the round trip.
-        while not await asyncio.to_thread(self._has_ended, extra):
-            elapsed_time = time() - start_time
-            # Only a regular check may time out, so an extra one never ends the wait early. When
-            # that check began before the deadline its answer may be out of date: ask once more.
-            if not extra and timeout is not None and elapsed_time >= timeout:
-                if checked_at - start_time < timeout and await asyncio.to_thread(
-                    self.is_terminal_state
-                ):
-                    return
-                raise TimeoutError(f"Timeout while waiting for job {self.id}.")
-            pause, extra = next(pauses)
+        while (pause := _next_pause(plan, await asyncio.to_thread(self._check))) is not None:
             await asyncio.sleep(pause)
-            checked_at = time()
 
     async def async_result(
         self, timeout: int | None = None, poll_interval: float | None = None
@@ -189,8 +217,8 @@ class QuantumJob(ABC):
         Args:
             timeout (int | None): Maximum number of seconds to wait for the job.
                 If None, waits indefinitely.
-            poll_interval (float | None): Seconds between status checks. If None, checks a
-                few times in the first 5 seconds, then every 5 seconds.
+            poll_interval (float | None): Seconds between status checks. If None, the
+                schedule of :meth:`wait_for_final_state`.
 
         Returns:
             Result[ResultDataType]: The result object associated with the job,
@@ -199,7 +227,9 @@ class QuantumJob(ABC):
         Raises:
             TimeoutError: If the job does not reach a terminal state before the timeout expires.
         """
-        await self._wait_for_final_state(timeout, poll_interval)
+        # A provider that overrides the wait gets a poll_interval only when the caller set one.
+        schedule = {} if poll_interval is None else {"poll_interval": poll_interval}
+        await self._wait_for_final_state(timeout, **schedule)
         # result() fetches over the network too, so it is offloaded for the same reason.
         return await asyncio.to_thread(self.result)
 

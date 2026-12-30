@@ -28,6 +28,7 @@ import socket
 import threading
 import time
 import warnings
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -37,11 +38,12 @@ from qbraid_core.services.runtime import QuantumRuntimeClient
 from qbraid_core.services.runtime.exceptions import QuantumRuntimeServiceRequestError
 from qbraid_core.services.runtime.schemas import DevicePricing, Program
 from qbraid_core.sessions import QbraidSessionV1
+from urllib3.exceptions import InsecureRequestWarning
 
 from qbraid.runtime import GroupJobSession, QbraidDevice
 from qbraid.runtime.native.device import _MAX_REQUESTS_AT_ONCE as AT_ONCE
 
-from .._resources import JOB_DATA_QIR, MockClient
+from .._resources import DEVICE_DATA_QIR, JOB_DATA_QIR, RESULTS_DATA_QIR, MockClient
 
 DROP = "drop the connection"
 
@@ -51,7 +53,11 @@ def _qrn(index: int) -> str:
 
 
 class _JobServer(ThreadingHTTPServer):
-    """Creates one job per ``POST /jobs``. ``reply(index)`` returns None, an HTTP status or DROP."""
+    """Creates one job per ``POST /jobs``. ``reply(index)`` returns None, an HTTP status or DROP.
+
+    ``pricing`` is what the device costs now, or the HTTP status that a read of it gets. The
+    job of program 0 is still running when first read; every other read finds a job completed.
+    """
 
     daemon_threads = True
 
@@ -59,6 +65,9 @@ class _JobServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.reply = lambda index: None
         self.received: list[int] = []
+        self.pricing: dict[str, float] | int = DEVICE_DATA_QIR["data"]["pricing"]
+        self.price_reads = 0
+        self.job_reads: list[str] = []
 
     @property
     def url(self) -> str:
@@ -83,8 +92,28 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):  # pylint: disable=invalid-name
-        """Answer the credential check a client makes when it is built."""
-        self._send(200, {"success": True, "data": {"organizationId": "org"}})
+        """Answer a read of the device, of a job or of its result, or the credential check."""
+        qrn = self.path.rsplit("/", 1)[-1]
+        if "/devices/" in self.path:
+            self.server.price_reads += 1
+            if isinstance(self.server.pricing, int):
+                self._send(self.server.pricing, {"success": False, "error": {"message": "no"}})
+            else:
+                device = {**DEVICE_DATA_QIR["data"], "pricing": self.server.pricing}
+                self._send(200, {"success": True, "data": device})
+        elif self.path.endswith("/result"):
+            result = {"status": "COMPLETED", "cost": "0", "resultData": RESULTS_DATA_QIR}
+            result["timeStamps"] = JOB_DATA_QIR["timeStamps"]
+            self._send(200, {"success": True, "data": result})
+        elif "/jobs/" in self.path:
+            first_read_of_job_0 = qrn == _qrn(0) and qrn not in self.server.job_reads
+            status = "RUNNING" if first_read_of_job_0 else "COMPLETED"
+            self.server.job_reads.append(qrn)
+            self._send(
+                200, {"success": True, "data": {**JOB_DATA_QIR, "jobQrn": qrn, "status": status}}
+            )
+        else:
+            self._send(200, {"success": True, "data": {"organizationId": "org"}})
 
     def do_POST(self):  # pylint: disable=invalid-name
         """Create a job, or fail as the test asks."""
@@ -184,6 +213,56 @@ def test_never_more_requests_at_once_than_the_limit(server, device):
     assert most <= AT_ONCE
 
 
+def test_a_list_is_submitted_waited_for_and_read(server, device):
+    """Sent side by side, a running job is checked again within seconds, and each job that
+    completed is read once: its result is built from the check that saw it complete."""
+    with GroupJobSession(client=MockClient()) as group:
+        jobs = device.submit(_programs(3), shots=10)
+    started = time.monotonic()
+    results = group.results().results
+    assert time.monotonic() - started < 4  # the second regular check comes after 5 seconds
+    assert list(results) == [job.id for job in jobs] == [_qrn(index) for index in range(3)]
+    for qrn, result in results.items():
+        assert (result.job_id, result.device_id) == (qrn, device.id)
+        assert result.data.get_counts() == RESULTS_DATA_QIR["measurementCounts"]
+    assert Counter(server.job_reads) == {_qrn(0): 2, _qrn(1): 1, _qrn(2): 1}
+
+
+@pytest.mark.parametrize("first", [0, 5])
+def test_at_most_three_jobs_exist_after_the_one_that_was_refused(server, device, first):
+    """A refusal that takes long does not let the rest of the list through meanwhile."""
+
+    def reply(index):
+        if index == first:
+            time.sleep(0.3)
+            return 402
+        return None
+
+    server.reply = reply
+    with pytest.raises(QuantumRuntimeServiceRequestError, match=f"refused {first}") as caught:
+        device.submit(_programs(20), shots=10)
+    assert sorted(server.received) == list(range(first + AT_ONCE))
+    assert caught.value.submitted_jobs.index(None) == first
+    assert caught.value.submitted_jobs[first + AT_ONCE :] == [None] * (20 - first - AT_ONCE)
+
+
+@pytest.mark.parametrize("now", [{"perTask": 0, "perShot": 0.01, "perMinute": 0}, 403])
+def test_a_simulator_that_got_a_price_is_sent_one_by_one(server, device, now):
+    """The device was free when it was loaded. Its price is read again for each list, and a
+    price, or a read that fails, means paid requests that must not overlap."""
+    server.pricing = now
+    lock = threading.Lock()
+
+    def reply(_):
+        assert not lock.locked()
+        with lock:
+            time.sleep(0.05)
+
+    server.reply = reply
+    assert len(device.submit(_programs(6), shots=10)) == 6
+    assert (server.received, server.price_reads) == (list(range(6)), 1)
+
+
 @pytest.mark.parametrize("outcome, status", [(429, 429), (402, 402), (503, 503), (DROP, None)])
 def test_failure_in_the_middle(server, device, caplog, outcome, status):
     """Nothing is resent or newly started, and the caller learns of every job that exists."""
@@ -235,25 +314,26 @@ def test_interrupt_waits_for_requests_under_way(server, device):
 
 
 @pytest.mark.usefixtures("ctrl_c")
-def test_second_interrupt_leaves_a_list_that_fills_in(server, device):
-    """A second Ctrl-C ends the wait; the jobs created after it still reach the list."""
+def test_second_interrupt_still_waits_for_requests_under_way(server, device):
+    """Pressing Ctrl-C again does not leave early: the group and the list hold every job."""
     under_way = threading.Barrier(AT_ONCE, timeout=5)
+    answered = []
 
-    def reply(_):
+    def reply(index):
         if under_way.wait() == 0:
             _thread.interrupt_main()
             time.sleep(0.7)
             _thread.interrupt_main()
-        time.sleep(1.5)
+        time.sleep(1)
+        answered.append(index)
 
     server.reply = reply
-    with pytest.raises(KeyboardInterrupt) as caught:
-        device.submit(_programs(20), shots=10)
-    known = [_qrn(index) for index in range(AT_ONCE)] + [None] * (20 - AT_ONCE)
-    deadline = time.monotonic() + 5
-    while caught.value.submitted_jobs != known and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert caught.value.submitted_jobs == known
+    known = [_qrn(index) for index in range(AT_ONCE)]
+    with GroupJobSession(client=MockClient()) as group:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            device.submit(_programs(20), shots=10)
+        assert (sorted(answered), [job.id for job in group.jobs]) == (list(range(AT_ONCE)), known)
+    assert caught.value.submitted_jobs == known + [None] * (20 - AT_ONCE)
     assert sorted(server.received) == list(range(AT_ONCE))
 
 
@@ -345,15 +425,15 @@ def test_jobs_that_may_cost_credits_are_sent_one_by_one(server, mock_profile, pr
         with pytest.raises(QuantumRuntimeServiceRequestError, match="refused 3") as caught:
             device.submit(_programs(6), shots=10, runtime_options=options)
         assert [job.id for job in group.jobs] == [_qrn(0), _qrn(1), _qrn(2)]
-    assert server.received == [0, 1, 2, 3]
-    assert not hasattr(caught.value, "submitted_jobs")
+    assert (server.received, server.price_reads) == ([0, 1, 2, 3], 0)
+    assert caught.value.submitted_jobs == [_qrn(0), _qrn(1), _qrn(2), None, None, None]
 
 
 def test_a_free_qpu_is_sent_one_by_one(server, mock_profile):
     """What a vendor charges for a QPU job may differ from the price of the device."""
     device = _device(server, mock_profile)
     device._profile = device.profile.model_copy(update={"simulator": False})
-    with patch.object(device, "_create_free_jobs") as side_by_side:
+    with patch("qbraid.runtime.native.device._send_side_by_side") as side_by_side:
         assert len(device.submit(_programs(3), shots=10)) == 3
     side_by_side.assert_not_called()
 
@@ -375,6 +455,34 @@ def test_requests_keep_the_callers_context_and_warning_filters(server, device):
         device.submit(_programs(40), shots=10)
     assert seen == ["caller"] * 40
     assert warnings.filters == before
+
+
+def test_two_lists_at_once_leave_the_warning_filters_alone(server, device):
+    """The second list starts while a request of the first has the filters changed."""
+    first_sent, first_done = threading.Event(), threading.Event()
+
+    def reply(index):
+        if index < 10:
+            first_sent.set()
+            time.sleep(0.3)
+        else:
+            assert first_done.wait(5)
+
+    def first_list():
+        device.submit(_programs(3), shots=10)
+        first_done.set()
+
+    server.reply = reply
+    second = [Program(format="qasm3", data=str(index)) for index in range(10, 13)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", InsecureRequestWarning)
+        before = list(warnings.filters)
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(first_list)
+            assert first_sent.wait(5)
+            assert len(device.submit(second, shots=10)) == 3
+            first.result()
+        assert warnings.filters == before
 
 
 @pytest.mark.parametrize("count", [0, 1])

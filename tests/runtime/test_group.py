@@ -413,15 +413,16 @@ class TestResults:
             job.result.assert_called_once()
 
     def test_results_leaves_the_schedule_to_the_job(self) -> None:
-        """Without a poll_interval, results() and the callback use the job's own schedule."""
+        """Without a poll_interval, results() and the callback pass none: a job class with a
+        wait of its own, written for the old default of 5 seconds, is not handed ``None``."""
         job = _make_mock_job("j1")
         with GroupJobSession(client=MockClient()) as group:
             group._register_job(job)
-            group.on_all_complete(lambda r: None)
+            group.on_all_complete(lambda r: None, timeout=3)
         group.results()
-        assert [call.kwargs["poll_interval"] for call in job.wait_for_final_state.mock_calls] == [
-            None,
-            None,
+        assert [call.kwargs for call in job.wait_for_final_state.mock_calls] == [
+            {"timeout": 3},
+            {"timeout": None},
         ]
 
     def test_results_empty_group(self):

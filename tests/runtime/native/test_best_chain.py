@@ -19,6 +19,7 @@ Tests for the search behind QbraidDevice.best_qubits().
 
 import math
 import random
+import sys
 from collections.abc import Sequence
 from itertools import permutations
 
@@ -46,6 +47,29 @@ def _cost(path: Sequence[int], node_costs: NodeCosts, edge_costs: EdgeCosts) -> 
     return sum(node_costs[node] for node in path) + sum(edges)
 
 
+def _search(
+    node_costs: NodeCosts, edge_costs: EdgeCosts, length: int
+) -> tuple[list[int] | None, int]:
+    """The chain, and how many partial chains the search looked at to find it.
+
+    Unlike seconds, that count is the same on every machine. A search that looks at more
+    than a million is stopped.
+    """
+    steps = 0
+
+    def count(frame, event: str, _: object) -> None:
+        nonlocal steps
+        steps += event == "call" and frame.f_code.co_name == "extend"
+        assert steps <= 1_000_000
+
+    before = sys.getprofile()
+    sys.setprofile(count)
+    try:
+        return best_chain(node_costs, edge_costs, length), steps
+    finally:
+        sys.setprofile(before)
+
+
 @pytest.mark.parametrize("length", [2, 3, 4, 5])
 @pytest.mark.parametrize("seed", range(4))
 def test_best_chain_is_the_cheapest_of_all_chains(seed: int, length: int) -> None:
@@ -61,10 +85,23 @@ def test_best_chain_is_the_cheapest_of_all_chains(seed: int, length: int) -> Non
 def test_best_chain_finds_a_long_chain_on_a_large_lattice() -> None:
     """Without a bound on what is left to add, this search takes over ten seconds."""
     node_costs, edge_costs = _lattice(12, 9, random.Random(1))
-    chain = best_chain(node_costs, edge_costs, 25)
+    chain, steps = _search(node_costs, edge_costs, 25)
     assert chain is not None
     assert len(set(chain)) == 25
     assert math.isfinite(_cost(chain, node_costs, edge_costs))
+    assert steps < 100_000  # 22,715 with the bound; without it, length 14 alone takes 163,582
+
+
+def test_best_chain_does_not_search_where_no_chain_fits() -> None:
+    """A chip with 24 usable qubits in a row has no chain of 25, and one unusable qubit in
+    the middle of the row leaves no chain of 13."""
+    edge_costs = {(qubit, qubit + 1): 0.01 for qubit in range(107)}
+    node_costs = {qubit: 0.01 if qubit < 24 else math.inf for qubit in range(108)}
+    assert _search(node_costs, edge_costs, 25) == (None, 0)
+    assert best_chain(node_costs, edge_costs, 24) == list(range(24))
+    node_costs[12] = math.inf
+    assert _search(node_costs, edge_costs, 13) == (None, 0)
+    assert best_chain(node_costs, edge_costs, 12) == list(range(12))
 
 
 def test_best_chain_keeps_the_first_of_equal_chains() -> None:

@@ -363,8 +363,8 @@ class GroupJobSession:
                 indefinitely. Note: this is applied per job, not across the
                 whole group, so with N jobs the total blocking time may
                 reach up to N * timeout seconds.
-            poll_interval: Seconds between status checks per job. ``None`` = a few checks in
-                the first 5 seconds, then every 5 seconds.
+            poll_interval: Seconds between status checks per job. ``None`` = the schedule
+                of :meth:`~qbraid.runtime.QuantumJob.wait_for_final_state`.
 
         Returns:
             GroupResult mapping jobQrn -> Result[ResultDataType].
@@ -376,9 +376,11 @@ class GroupJobSession:
         if self._group_data is None:
             raise RuntimeError("Group session has not been opened.")
 
+        # A job class with its own wait gets a poll_interval only when the caller set one.
+        schedule = {} if poll_interval is None else {"poll_interval": poll_interval}
         results: dict[str, Result] = {}
         for job in self._jobs:
-            job.wait_for_final_state(timeout=timeout, poll_interval=poll_interval)
+            job.wait_for_final_state(timeout=timeout, **schedule)
             results[str(job.id)] = job.result()
 
         return GroupResult(group_id=self._group_data.groupJobQrn, results=results)
@@ -428,8 +430,8 @@ class GroupJobSession:
             timeout: Max seconds to wait **per job** for terminal state.
                 ``None`` = indefinite. Applied per job, so total blocking
                 time may reach up to N * timeout seconds for N jobs.
-            poll_interval: Seconds between status polls per job. ``None`` = a few polls in
-                the first 5 seconds, then every 5 seconds.
+            poll_interval: Seconds between status polls per job. ``None`` = the schedule
+                of :meth:`~qbraid.runtime.QuantumJob.wait_for_final_state`.
 
         Example:
             >>> with GroupJobSession(name="sweep") as group:

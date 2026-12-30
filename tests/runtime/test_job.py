@@ -21,9 +21,13 @@ Unit tests for quantum jobs functions and data types
 import asyncio
 import time
 from collections.abc import Callable, Collection
+from typing import Any
 from unittest.mock import patch
 
 import pytest
+import requests
+from qbraid_core.exceptions import RequestsApiError
+from qbraid_core.services.runtime.exceptions import QuantumRuntimeServiceRequestError
 from qbraid_core.services.runtime.schemas import Result as CoreResult
 from qbraid_core.services.runtime.schemas import RuntimeJob
 
@@ -301,16 +305,17 @@ class _FakeClock:
         check_seconds: list[float],
         ends_at: float,
         failing: Collection[float] = (),
+        error: Exception | None = None,
     ) -> None:
         self.now = 0.0
-        self.checks = []
+        self.checks: list[float] = []
         self._seconds = iter(check_seconds)
         self._ends_at = ends_at
         self._failing = failing
-        self._patches = [
+        self._error = error or ConnectionError()
+        self._patches: list[Any] = [
             patch.object(job, "is_terminal_state", side_effect=self._check),
             patch("qbraid.runtime.job.monotonic", lambda: self.now),
-            patch("qbraid.runtime.job.time", lambda: self.now),
             patch("qbraid.runtime.job.sleep", self._sleep),
             patch("qbraid.runtime.job.asyncio.sleep", self._async_sleep),
         ]
@@ -319,7 +324,7 @@ class _FakeClock:
         """Answer with the job's state at the start of the check."""
         self.checks.append(self.now)
         if self.now in self._failing:
-            raise ConnectionError
+            raise self._error
         ended = self.now >= self._ends_at
         self.now += next(self._seconds)
         return ended
@@ -390,16 +395,51 @@ def test_extra_checks_do_not_time_out(quantum_job: QuantumJob, wait: Callable[..
     assert clock.checks == [0, 0.5, 1.5, 3, 5]
 
 
-@pytest.mark.parametrize("wait", [_wait, _async_result])
-def test_only_a_regular_check_may_fail(quantum_job: QuantumJob, wait: Callable[..., None]) -> None:
-    """A request that fails on an extra check is tried again by the regular one."""
-    with _FakeClock(quantum_job, [0] * 5, ends_at=4, failing={0.5, 1.5, 3}) as clock:
-        wait(quantum_job)
-    assert clock.checks == [0, 0.5, 1.5, 3, 5]
+def _api_error(status: int | None, cause: Exception | None = None) -> Exception:
+    """What the qBraid client raises for a failed request; no status means no answer."""
+    error = QuantumRuntimeServiceRequestError("Failed to retrieve job 'x': no.")
+    error.__cause__ = RequestsApiError("no.", status_code=status)
+    error.__cause__.__cause__ = cause
+    return error
 
-    with _FakeClock(quantum_job, [0] * 5, ends_at=4, failing={5}):
-        with pytest.raises(ConnectionError):
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError(),
+        TimeoutError(),
+        _api_error(429),
+        _api_error(503),
+        _api_error(None, requests.ConnectionError()),
+        _api_error(None, requests.Timeout()),
+    ],
+)
+def test_a_temporary_failure_of_an_extra_check_ends_the_extra_checks(
+    quantum_job: QuantumJob, wait: Callable[..., None], error: Exception
+) -> None:
+    """The request is tried again by the regular check, which raises if it still fails."""
+    with _FakeClock(quantum_job, [0] * 3, ends_at=4, failing={0.5}, error=error) as clock:
+        wait(quantum_job)
+    assert clock.checks == [0, 0.5, 5]
+
+    with _FakeClock(quantum_job, [0] * 3, ends_at=4, failing={0.5, 5}, error=error):
+        with pytest.raises(type(error)):
             wait(quantum_job)
+
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+@pytest.mark.parametrize(
+    "error", [KeyError("UNMAPPED"), ValueError(), _api_error(404), _api_error(None)]
+)
+def test_any_other_failure_of_an_extra_check_is_raised(
+    quantum_job: QuantumJob, wait: Callable[..., None], error: Exception
+) -> None:
+    """Such as a status the SDK does not know, or a job that is gone: waiting cannot help."""
+    with _FakeClock(quantum_job, [0] * 3, ends_at=4, failing={1.5}, error=error) as clock:
+        with pytest.raises(type(error)):
+            wait(quantum_job)
+    assert clock.checks == [0, 0.5, 1.5]
 
 
 @pytest.mark.parametrize("wait", [_wait, _async_result])
@@ -413,13 +453,31 @@ def test_a_job_that_ends_in_time_does_not_time_out(
         wait(quantum_job, **kwargs)
     assert clock.checks[-2:] == [5, 6.5]
 
-    with _FakeClock(quantum_job, seconds, ends_at=5.9, failing={6.5}):
-        with pytest.raises(ConnectionError):
-            wait(quantum_job, **kwargs)
-
     with _FakeClock(quantum_job, seconds, ends_at=99):
         with pytest.raises(TimeoutError):
             wait(quantum_job, **kwargs)
+
+    # The wait has timed out by then, whatever the one check after the deadline says.
+    with _FakeClock(quantum_job, seconds, ends_at=5.9, failing={6.5}, error=KeyError()):
+        with pytest.raises(TimeoutError) as caught:
+            wait(quantum_job, **kwargs)
+    assert isinstance(caught.value.__cause__, KeyError)
+
+
+@pytest.mark.parametrize("poll_interval", [None, 2])
+def test_a_wait_of_its_own_gets_a_poll_interval_only_when_one_is_set(
+    quantum_job: QuantumJob, poll_interval: int | None
+) -> None:
+    """A provider's wait written for the old default of 5 seconds is not handed ``None``."""
+    seen = []
+
+    async def own_wait(timeout: int | None = None, poll_interval: int = 5) -> None:
+        seen.append((timeout, poll_interval))
+
+    with patch.object(quantum_job, "_wait_for_final_state", own_wait):
+        with patch.object(quantum_job, "result", return_value="done"):
+            assert asyncio.run(quantum_job.async_result(7, poll_interval)) == "done"
+    assert seen == [(7, poll_interval or 5)]
 
 
 def test_wait_for_final_state_success(quantum_job):
