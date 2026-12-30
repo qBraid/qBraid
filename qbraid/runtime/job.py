@@ -108,7 +108,8 @@ class QuantumJob(ABC):
         With the default ``poll_interval``, and when the first query took under a second, the
         job is also queried 0.5, 1.5 and 3 seconds after it, so that a short job is seen soon
         after it ends. These extra queries never raise and never time out; one that fails ends
-        them. The queries every ``poll_interval`` seconds, and the timeout, are unchanged.
+        them. A stalled one can hold up the next regular query, and that delay does not count
+        towards ``timeout``.
 
         Args:
             timeout: Seconds to wait for the job. If ``None``, wait indefinitely.
