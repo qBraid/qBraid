@@ -22,6 +22,9 @@ through QbraidJob.result().
 from unittest.mock import patch
 
 import pytest
+from qbraid_core.services.runtime import QuantumRuntimeServiceRequestError
+from qbraid_core.services.runtime.schemas.job import RuntimeJob
+from qbraid_core.services.runtime.schemas.result import BatchResult as CoreBatchResult
 
 from qbraid._caching import cache_disabled
 from qbraid.runtime import BatchResult, Result
@@ -194,8 +197,27 @@ class TestBatchResult:
         assert isinstance(result, Result)
         assert not isinstance(result, BatchResult)
 
-    def test_batch_result_failed_job(self, device, client):
-        """A failed batch job returns a BatchResult with success=False and the failure reason."""
+    @pytest.mark.parametrize(
+        "stored_result",
+        [
+            {"side_effect": QuantumRuntimeServiceRequestError("Job result not found.")},
+            {"side_effect": ValueError("malformed response")},
+            {"side_effect": KeyError("data")},
+            {
+                "return_value": CoreBatchResult.model_validate(
+                    {
+                        "status": "FAILED",
+                        "cost": "0",
+                        "timeStamps": JOB_DATA_BATCH_EQUAL1["timeStamps"],
+                        "results": [],
+                    }
+                )
+            },
+        ],
+        ids=["request-error", "malformed", "missing-data", "missing-circuits"],
+    )
+    def test_batch_result_failed_job(self, device, client, stored_result):
+        """A failed batch without usable stored results returns empty results and the reason."""
         original_status = JOB_DATA_BATCH_EQUAL1["status"]
         JOB_DATA_BATCH_EQUAL1["status"] = "FAILED"
         JOB_DATA_BATCH_EQUAL1["statusMsg"] = "Unsupported submit option(s): ['bogus']"
@@ -205,18 +227,85 @@ class TestBatchResult:
                 device=device,
                 client=client,
             )
-            result = job.result()
+            with patch.object(client, "get_job_result", **stored_result):
+                result = job.result()
             assert isinstance(result, BatchResult)
             assert result.num_circuits == 3
             assert result.success is False
             for circuit_result in result.results:
                 assert circuit_result.success is False
+                assert circuit_result.data.measurement_counts is None
                 assert circuit_result.details["status_message"] == (
                     "Unsupported submit option(s): ['bogus']"
                 )
         finally:
             JOB_DATA_BATCH_EQUAL1["status"] = original_status
             JOB_DATA_BATCH_EQUAL1["statusMsg"] = None
+
+    def test_failed_batch_keeps_completed_circuits(self, device, client):
+        """A batch that ends FAILED still returns the counts of the circuits that completed.
+
+        Reproduces issue #1557: 2 of 3 circuits completed and were charged, but result()
+        returned empty results for all three. The response is modeled on a real gpu-sv batch
+        with one unsupported circuit.
+        """
+        reason = (
+            "Unsupported OpenQASM feature: mid-circuit measurement "
+            "('h' acts on q[0] after it was measured)"
+        )
+        time_stamps = JOB_DATA_BATCH_EQUAL1["timeStamps"]
+        job_model = RuntimeJob.model_validate(
+            {
+                **JOB_DATA_BATCH_EQUAL1,
+                "status": "FAILED",
+                "statusMsg": f"circuit 2 of 3: {reason}",
+            }
+        )
+        stored_result = CoreBatchResult.model_validate(
+            {
+                "status": "FAILED",
+                "cost": "0.03",
+                "timeStamps": time_stamps,
+                "results": [
+                    {
+                        "status": "COMPLETED",
+                        "cost": "0.015",
+                        "timeStamps": time_stamps,
+                        "resultData": {"measurementCounts": {"00": 60, "11": 40}},
+                    },
+                    {
+                        "status": "FAILED",
+                        "cost": "0",
+                        "timeStamps": time_stamps,
+                        "resultData": {"statusMsg": reason},
+                    },
+                    {
+                        "status": "COMPLETED",
+                        "cost": "0.015",
+                        "timeStamps": time_stamps,
+                        "resultData": {"measurementCounts": {"01": 30, "10": 70}},
+                    },
+                ],
+            }
+        )
+        job = QbraidJob(job_id=JOB_DATA_BATCH_EQUAL1["jobQrn"], device=device, client=client)
+        with (
+            patch.object(client, "get_job", return_value=job_model),
+            patch.object(client, "get_job_result", return_value=stored_result),
+        ):
+            result = job.result()
+
+        assert isinstance(result, BatchResult)
+        assert result.success is False
+        assert [r.success for r in result.results] == [True, False, True]
+        assert result.results[0].data.get_counts() == {"00": 60, "11": 40}
+        assert result.results[1].details["statusMsg"] == reason
+        assert ["status_message" in details for details in result.details] == [False, True, False]
+        assert result.results[2].data.get_counts() == {"01": 30, "10": 70}
+
+        aggregate = result.data.to_dict()
+        assert aggregate["shots"] == [100, 0, 100]
+        assert aggregate["num_measured_qubits"] == [2, 0, 2]
 
     def test_single_circuit_failed_result(self, device, client):
         """A failed single-circuit job returns success=False and carries the failure reason."""
