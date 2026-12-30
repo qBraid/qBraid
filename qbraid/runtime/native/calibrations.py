@@ -19,6 +19,7 @@ Module providing calibration-based qubit selection helpers for QbraidDevice
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict
 from typing import TYPE_CHECKING
@@ -109,6 +110,12 @@ def edge_costs(
     }
 
 
+# Paths kept at each length by the quick first guess in best_chain().
+_GUESS_WIDTH = 200
+# Slack for comparing costs that were summed in a different order.
+_SLACK = 1 + 1e-9
+
+
 def best_chain(
     node_costs: dict[int, float],
     edge_costs_map: dict[tuple[int, int], float],
@@ -116,11 +123,10 @@ def best_chain(
 ) -> list[int] | None:
     """Simple path of ``length`` qubits minimizing summed node and edge costs.
 
-    Exhaustive depth-first search with branch-and-bound pruning. On sparse
-    hardware lattices this is fast for the chain lengths circuits use in
-    practice; it is not intended for lengths approaching the full device. On a
-    107-qubit lattice, ``length`` 20 returns in about a second and 24 in under
-    ten, while 30 does not finish in a minute.
+    Depth-first search that finds the exact optimum. It gives up on a path as soon as the
+    cheapest way to complete it, ignoring whether qubits repeat, costs more than the best path
+    known, starting from a quick guess. On a 108-qubit square lattice, ``length`` 25 takes well
+    under a second and 30 a few seconds, while 40 may not finish in a minute.
     """
     adjacency: dict[int, list[tuple[int, float]]] = defaultdict(list)
     for (node_a, node_b), cost in edge_costs_map.items():
@@ -129,23 +135,61 @@ def best_chain(
             adjacency[node_b].append((node_a, cost))
     for neighbors in adjacency.values():
         neighbors.sort(key=lambda item: (item[1], item[0]))
+    if length > len(adjacency):
+        return None
+
+    # remaining[k][a, b]: a lower bound on the cost of k more steps after the step from a to b,
+    # taken over all walks that do not turn straight back.
+    remaining = [{(a, b): 0.0 for a in adjacency for b, _ in adjacency[a]}]
+    for _ in range(length - 2):
+        after = remaining[-1]
+        # The cheapest ways on from each qubit. An edge listed in both directions appears twice,
+        # so three of them always include one that does not turn back.
+        onward = {
+            b: heapq.nsmallest(
+                3, ((cost + node_costs.get(c, 0.0) + after[b, c], c) for c, cost in adjacency[b])
+            )
+            for b in adjacency
+        }
+        remaining.append(
+            {(a, b): next((cost for cost, c in onward[b] if c != a), math.inf) for a, b in after}
+        )
+
+    # The guess: grow paths step by step, keeping only the most promising ones.
+    paths: list[tuple[float, tuple[int, ...]]] = [
+        (node_costs.get(start, 0.0), (start,)) for start in adjacency
+    ]
+    for left in reversed(range(length - 1)):
+        longer = []
+        for cost, path in paths:
+            for node, edge_cost in adjacency[path[-1]]:
+                if node not in path:
+                    total = cost + edge_cost + node_costs.get(node, 0.0)
+                    longer.append((total + remaining[left][path[-1], node], total, (*path, node)))
+        paths = [(total, path) for _, total, path in heapq.nsmallest(_GUESS_WIDTH, longer)]
+    limit = min((cost for cost, _ in paths), default=math.inf) * _SLACK
 
     best_cost = math.inf
     best_path: list[int] = []
 
     def extend(path: list[int], in_path: set[int], cost: float) -> None:
-        nonlocal best_cost, best_path
+        nonlocal best_cost, best_path, limit
         if cost >= best_cost:
             return
         if len(path) == length:
             best_cost, best_path = cost, list(path)
+            limit = min(limit, cost * _SLACK)
             return
+        bound = remaining[length - len(path) - 1]
         for neighbor, edge_cost in adjacency[path[-1]]:
             if neighbor in in_path:
                 continue
+            total = cost + edge_cost + node_costs.get(neighbor, 0.0)
+            if total + bound[path[-1], neighbor] > limit:
+                continue
             in_path.add(neighbor)
             path.append(neighbor)
-            extend(path, in_path, cost + edge_cost + node_costs.get(neighbor, 0.0))
+            extend(path, in_path, total)
             path.pop()
             in_path.remove(neighbor)
 
