@@ -392,11 +392,22 @@ def _wait_before(clock: _FakeClock, timeout: float | None, poll_interval: float 
         ({}, [2] * 4, [0, 7, 14, 21]),
         ({}, [0, 6, 0, 0], [0, 0.5, 6.5, 11.5]),
         ({}, [0, KeyError("UNMAPPED"), 0, 0], [0, 0.5, 5, 10]),
-        ({"timeout": 6}, [0, 5.5, 0, 0], [0, 0.5, 6, 11]),
+        ({"timeout": 60}, [0] * 7, [0, 0.5, 1.5, 3, 5, 10, 15]),
+        ({"timeout": 5}, [0] * 2, [0, 5]),
         ({"poll_interval": 2}, [0] * 5, [0, 2, 4, 6, 8]),
         ({"poll_interval": 60}, [0] * 3, [0, 60, 120]),
     ],
-    ids=["default", "0.25 s", "slow first check", "stalled", "failed", "overrun", "2 s", "60 s"],
+    ids=[
+        "default",
+        "0.25 s",
+        "slow first check",
+        "stalled",
+        "failed",
+        "timeout",
+        "short timeout",
+        "2 s",
+        "60 s",
+    ],
 )
 def test_when_a_waiting_job_is_checked(
     quantum_job: QuantumJob,
@@ -406,12 +417,21 @@ def test_when_a_waiting_job_is_checked(
     expected: list[float],
 ) -> None:
     """Seconds at which each status check starts, until the job ends at the last one. An extra
-    check that stalls or fails ends the extra checks, and the regular one follows. The second it
-    ran past the regular check does not count towards the timeout of 6: before, that wait
-    returned at the check after 10 seconds."""
+    check that stalls or fails ends the extra checks, and the regular one follows."""
     with _FakeClock(quantum_job, check_seconds, expected[-1]) as clock:
         wait(quantum_job, **kwargs)
     assert clock.checks == expected
+
+
+@pytest.mark.parametrize("wait", [_wait, _async_result])
+def test_a_stalled_extra_check_does_not_move_the_deadline(
+    quantum_job: QuantumJob, wait: Callable[..., None]
+) -> None:
+    """The extra check at 0.5 s takes 8 s, the job ends at 36 s and the timeout is 30 s."""
+    with _FakeClock(quantum_job, [0, 8] + [0] * 9, ends_at=36) as clock:
+        with pytest.raises(TimeoutError):
+            wait(quantum_job, timeout=30)
+    assert clock.checks == [0, 0.5, 8.5, 13.5, 18.5, 23.5, 28.5, 33.5]
 
 
 def _outcome(clock: _FakeClock, wait: Callable[[], None]) -> tuple[object, float]:
@@ -432,8 +452,9 @@ def test_extra_checks_only_let_a_wait_end_sooner(
     """For random check times, stalls, failures and timeouts, against the wait as it was.
 
     Where that wait returned, the new one returns, and no later. Where it raised, the new one
-    raises the same at the same check, or returns because the job has ended. The only delay is
-    the time an extra check ran past the moment the second regular check was due.
+    raises the same at the same check, or returns because the job has ended. Only an extra check
+    that ran past the moment the second regular check was due changes this: the regular checks
+    move by that time, so the wait can end that much later, or reach its timeout first.
     """
     rng = random.Random(1)
 
@@ -457,7 +478,8 @@ def test_extra_checks_only_let_a_wait_end_sooner(
         with _FakeClock(quantum_job, regular, ends_at, extra) as clock:
             now, now_at = _outcome(clock, partial(wait, quantum_job, **kwargs))
 
-        assert now in ("ended", was), (regular, extra, ends_at, kwargs)
+        allowed = ["ended", was] + [TimeoutError] * (clock.overrun > 0 and bool(kwargs["timeout"]))
+        assert now in allowed, (regular, extra, ends_at, kwargs)
         assert now_at <= was_at + clock.overrun + 1e-9, (regular, extra, ends_at, kwargs)
         sooner += now_at < was_at - 0.5
     assert sooner > 20  # and some of them did end sooner, by over half a second

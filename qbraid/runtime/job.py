@@ -42,13 +42,6 @@ def _extra_pauses(checked: float) -> Iterator[float]:
             yield pause
 
 
-def _until_regular_check(checked: float, poll_interval: float) -> tuple[float, float]:
-    """Seconds left until the regular check that follows the extra ones, and the seconds the
-    extra ones ran past it. That overrun does not count towards the timeout."""
-    late = monotonic() - checked - poll_interval
-    return max(0.0, -late), max(0.0, late)
-
-
 class QuantumJob(ABC):
     """Abstract interface for job-like classes."""
 
@@ -108,8 +101,8 @@ class QuantumJob(ABC):
         With the default ``poll_interval``, and when the first query took under a second, the
         job is also queried 0.5, 1.5 and 3 seconds after it, so that a short job is seen soon
         after it ends. These extra queries never raise and never time out; one that fails ends
-        them. A stalled one can hold up the next regular query, and that delay does not count
-        towards ``timeout``.
+        them. There are none when ``timeout`` runs out before the next regular query, which a
+        stalled one can hold up.
 
         Args:
             timeout: Seconds to wait for the job. If ``None``, wait indefinitely.
@@ -126,15 +119,18 @@ class QuantumJob(ABC):
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause: float = poll_interval
             # Under a second after the start: only the first check, and a quick one.
-            if poll_interval == 5 and checked - start_time < 1:
+            if (
+                poll_interval == 5
+                and checked - start_time < 1
+                and (timeout is None or checked - start_time + poll_interval < timeout)
+            ):
                 for extra in _extra_pauses(checked):
                     sleep(extra)
                     if (ended := self._ended_at_extra_check()) is None:
                         break
                     if ended:
                         return
-                pause, overrun = _until_regular_check(checked, poll_interval)
-                start_time += overrun
+                pause = max(0.0, checked + poll_interval - monotonic())
             sleep(pause)
 
     async def _wait_for_final_state(
@@ -168,15 +164,18 @@ class QuantumJob(ABC):
                 raise TimeoutError(f"Timeout while waiting for job {self.id}.")
             pause: float = poll_interval
             # Under a second after the start: only the first check, and a quick one.
-            if poll_interval == 5 and checked - start_time < 1:
+            if (
+                poll_interval == 5
+                and checked - start_time < 1
+                and (timeout is None or checked - start_time + poll_interval < timeout)
+            ):
                 for extra in _extra_pauses(checked):
                     await asyncio.sleep(extra)
                     if (ended := await asyncio.to_thread(self._ended_at_extra_check)) is None:
                         break
                     if ended:
                         return
-                pause, overrun = _until_regular_check(checked, poll_interval)
-                start_time += overrun
+                pause = max(0.0, checked + poll_interval - monotonic())
             await asyncio.sleep(pause)
 
     async def async_result(

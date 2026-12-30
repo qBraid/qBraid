@@ -17,6 +17,7 @@ Unit tests for lazy loading of modules, objects and entry points
 
 """
 import importlib.metadata
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -120,6 +121,7 @@ def test_a_plugin_installed_while_running_is_found(tmp_path, monkeypatch):
     """Only qBraid's own entry points are kept. A lookup that fails is not remembered, and a
     plugin cannot take a name that qBraid ships."""
     monkeypatch.syspath_prepend(str(tmp_path))
+    sys.path.append(sys.path.pop(0))  # last, where a plugin's entry points used to win
     with pytest.raises(ValueError, match="not found"):
         load_entrypoint("programs", "runtime_plugin_demo")
 
