@@ -143,10 +143,11 @@ def best_chain(
     remaining = [{(a, b): 0.0 for a in adjacency for b, _ in adjacency[a]}]
     for _ in range(length - 2):
         after = remaining[-1]
-        # The two cheapest ways on from each qubit: at most one of them turns back.
+        # The cheapest ways on from each qubit. An edge listed in both directions appears twice,
+        # so three of them always include one that does not turn back.
         onward = {
             b: heapq.nsmallest(
-                2, ((cost + node_costs.get(c, 0.0) + after[b, c], c) for c, cost in adjacency[b])
+                3, ((cost + node_costs.get(c, 0.0) + after[b, c], c) for c, cost in adjacency[b])
             )
             for b in adjacency
         }
@@ -155,7 +156,9 @@ def best_chain(
         )
 
     # The guess: grow paths step by step, keeping only the most promising ones.
-    paths = [(node_costs.get(start, 0.0), (start,)) for start in adjacency]
+    paths: list[tuple[float, tuple[int, ...]]] = [
+        (node_costs.get(start, 0.0), (start,)) for start in adjacency
+    ]
     for left in reversed(range(length - 1)):
         longer = []
         for cost, path in paths:

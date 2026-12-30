@@ -53,6 +53,7 @@ def test_best_chain_is_the_cheapest_of_all_chains(seed: int, length: int) -> Non
     node_costs, edge_costs = _lattice(3, 3, random.Random(seed))
     chain = best_chain(node_costs, edge_costs, length)
     best = min(_cost(path, node_costs, edge_costs) for path in permutations(range(9), length))
+    assert chain is not None
     assert len(set(chain)) == length
     assert _cost(chain, node_costs, edge_costs) == pytest.approx(best)
 
@@ -61,6 +62,7 @@ def test_best_chain_finds_a_long_chain_on_a_large_lattice() -> None:
     """Without a bound on what is left to add, this search takes over ten seconds."""
     node_costs, edge_costs = _lattice(12, 9, random.Random(1))
     chain = best_chain(node_costs, edge_costs, 25)
+    assert chain is not None
     assert len(set(chain)) == 25
     assert math.isfinite(_cost(chain, node_costs, edge_costs))
 
@@ -85,6 +87,13 @@ def test_best_chain_stops_early_when_no_chain_can_be_better(node_cost: float, fo
     assert (chain is not None) == found
 
 
-def test_best_chain_longer_than_the_device() -> None:
-    """The answer comes back before anything of that size is built."""
-    assert best_chain({}, {(0, 1): 0.01, (1, 2): 0.01}, 10**9) is None
+def test_best_chain_with_edges_listed_in_both_directions() -> None:
+    """The bound must not take the way back for a way on."""
+    edge_costs = {(0, 1): 1.0, (1, 0): 1.0, (1, 2): 1.0, (0, 3): 2.0}
+    assert best_chain({}, edge_costs, 4) == [2, 1, 0, 3]
+
+
+def test_best_chain_longer_than_the_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The answer comes back before any table of that length is built."""
+    monkeypatch.setattr("qbraid.runtime.native.calibrations.heapq.nsmallest", None)
+    assert best_chain({}, {(0, 1): 0.01, (1, 2): 0.01}, 4) is None
