@@ -22,7 +22,7 @@ testing without making actual API calls.
 """
 # pylint: disable=too-many-lines,line-too-long
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -17866,6 +17866,39 @@ class MockClientCompiledProgram(MockQuantumRuntimeClient):
         if self._error is not None:
             raise self._error
         return self._result
+
+
+@pytest.mark.parametrize(
+    ("client", "job_qrn", "reads"),
+    [
+        (MockQuantumRuntimeClient(), SV1_GET_JOB.jobQrn, 1),
+        # Its reason or cost can be filled in after the status, so it is read again.
+        (MockClientWithFailedJob(), FAILED_GET_JOB.jobQrn, 2),
+    ],
+    ids=["completed", "failed"],
+)
+def test_result_reads_a_completed_job_once(client, job_qrn, reads):
+    """The poll that saw the job complete already holds what the result needs."""
+    with patch.object(client, "get_job", wraps=client.get_job) as get_job:
+        result = QbraidJob(job_id=job_qrn, client=client).result()
+    assert (get_job.call_count, result.job_id) == (reads, job_qrn)
+
+
+def test_result_does_not_depend_on_what_the_caller_did_to_the_job():
+    """Restored from saved metadata, pointed at another job, or with its metadata edited."""
+    client = MockQuantumRuntimeClient()
+    saved = SV1_GET_JOB.model_dump(mode="json")
+    restored = QbraidJob(job_id=SV1_GET_JOB.jobQrn, client=client, **saved)
+    moved = QbraidJob(job_id=RIGETTI_GET_JOB.jobQrn, client=client)
+    moved.status()
+    moved._job_id = SV1_GET_JOB.jobQrn
+    edited = QbraidJob(job_id=SV1_GET_JOB.jobQrn, client=client)
+    edited.metadata().update(deviceQrn="another:device", experimentType="unknown")
+    expected = QbraidJob(job_id=SV1_GET_JOB.jobQrn, client=client).result()
+    for job in (restored, moved, edited):
+        result = job.result()
+        assert (result.job_id, result.device_id) == (expected.job_id, expected.device_id)
+        assert result.data.get_counts() == expected.data.get_counts()
 
 
 def test_compiled_program_returns_program():
