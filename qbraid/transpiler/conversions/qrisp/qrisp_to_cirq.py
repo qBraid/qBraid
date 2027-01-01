@@ -37,12 +37,19 @@ if TYPE_CHECKING:
 def qrisp_to_cirq(qrisp_qc: qrisp_.QuantumCircuit) -> Circuit:
     """Returns a Cirq circuit equivalent to the input Qrisp circuit.
 
+    Barrier instructions are omitted because Cirq has no barrier instruction.
+
     Args:
         qrisp_qc: Qrisp circuit to convert to a Cirq circuit.
 
     Returns:
         Cirq Circuit object equivalent to the input Qrisp circuit.
     """
+    instructions = [instr for instr in qrisp_qc.data if instr.op.name != "barrier"]
+    if len(instructions) != len(qrisp_qc.data):
+        qrisp_qc = qrisp_qc.copy()
+        qrisp_qc.data = instructions
+
     circuit = qrisp_qc.to_cirq()
     # qrisp emits extended-precision (numpy.longdouble) gate exponents, which cirq's QASM
     # exporter cannot format ("Invalid format specifier 'half_turns'"). Recast them to
