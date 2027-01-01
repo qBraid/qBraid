@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import cirq
+import numpy as np
 import pytest
 from cirq import CNOT, Circuit, GridQubit, H, LineQubit, Moment, NamedQubit, X, Y, Z
 
@@ -146,6 +147,45 @@ def test_convert_named_qubit_to_line_qubit():
     program._convert_to_line_qubits()
     for qubit in program.qubits:
         assert isinstance(qubit, LineQubit)
+
+
+def test_populate_idle_qubits_with_colliding_register_labels() -> None:
+    """Reproduce #1553 with a CNOT between two QASM registers' first qubits."""
+    a0, b0 = cirq.NamedQubit("a_0"), cirq.NamedQubit("b_0")
+    program = CirqCircuit(cirq.Circuit(cirq.H(a0), cirq.CNOT(a0, b0)))
+
+    program.populate_idle_qubits()
+
+    q0, q1 = LineQubit.range(2)
+    assert program.program == Circuit(H(q0), CNOT(q0, q1))
+
+
+@pytest.mark.parametrize(
+    "first_qubit",
+    [NamedQubit("a_0"), NamedQubit("a_1"), LineQubit(-1)],
+    ids=["collision", "permuted", "negative"],
+)
+def test_populate_idle_qubits_preserves_named_qubit_order(first_qubit: cirq.Qid) -> None:
+    """Catch silent merges and permutations with gates in separate moments."""
+    second_qubit = NamedQubit("b_0")
+    circuit = Circuit(Moment(H(first_qubit)), Moment(X(second_qubit)))
+    program = CirqCircuit(circuit)
+
+    program.populate_idle_qubits()
+
+    q0, q1 = LineQubit.range(2)
+    assert program.program == Circuit(Moment(H(q0)), Moment(X(q1)))
+    np.testing.assert_allclose(program.program.unitary(), circuit.unitary())
+
+
+def test_convert_ordered_named_qubits_preserves_sparse_labels() -> None:
+    """Keep valid sparse labels in Cirq's numeric name order, including q_10."""
+    q2, q10 = LineQubit(2), LineQubit(10)
+    program = CirqCircuit(Circuit(CNOT(NamedQubit("q_10"), NamedQubit("q_2"))))
+
+    program._convert_to_line_qubits()
+
+    assert program.program == Circuit(CNOT(q10, q2))
 
 
 def test_reverse_named_qubit_order():
