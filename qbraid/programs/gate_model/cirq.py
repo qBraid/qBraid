@@ -149,36 +149,36 @@ class CirqCircuit(GateModelProgram):
         )
 
     def _convert_to_line_qubits(self) -> None:
-        """Converts a Cirq circuit constructed using NamedQubits to
-        a Cirq circuit constructed using LineQubits."""
+        """Relabel the circuit with distinct LineQubits in Cirq's sorted order.
+
+        Keep the original integer labels when they are non-negative and strictly
+        increasing in that order. Otherwise, assign contiguous indices from zero.
+        """
         qubits = sorted(self.qubits)
-        num_grid_qubits = sum(isinstance(qubit, cirq.GridQubit) for qubit in qubits)
+        default_indices = range(len(qubits))
+        grid_qubits = [qubit for qubit in qubits if isinstance(qubit, cirq.GridQubit)]
+        indices: list[int] | range
 
-        # Check if all qubits are GridQubits
-        if len(qubits) == num_grid_qubits:
-            rows, cols = zip(
-                *((qubit.row, qubit.col) for qubit in qubits if isinstance(qubit, cirq.GridQubit))
-            )
-
-            rows_all_equal = len(set(rows)) == 1
-            cols_all_equal = len(set(cols)) == 1
-
-            if rows_all_equal:
-                qubit_map = {qubit: cirq.LineQubit(qubit.col) for qubit in qubits}
-            elif cols_all_equal:
-                qubit_map = {qubit: cirq.LineQubit(qubit.row) for qubit in qubits}
+        if grid_qubits and len(grid_qubits) == len(qubits):
+            rows, cols = zip(*((qubit.row, qubit.col) for qubit in grid_qubits))
+            if len(set(rows)) == 1:
+                indices = list(cols)
+            elif len(set(cols)) == 1:
+                indices = list(rows)
             else:
-                qubit_map = {qubit: cirq.LineQubit(i) for i, qubit in enumerate(qubits)}
+                indices = default_indices
         else:
-            qubit_map = {}
-            for i, qubit in enumerate(qubits):
-                try:
-                    qubit_map[qubit] = cirq.LineQubit(self._int_from_qubit(qubit))
-                except ValueError:
-                    # If _int_from_qubit fails, fallback to default contiguous qubit mapping
-                    qubit_map = {qubit: cirq.LineQubit(i) for i, qubit in enumerate(qubits)}
-                    break
+            try:
+                indices = [self._int_from_qubit(qubit) for qubit in qubits]
+            except ValueError:
+                indices = default_indices
 
+        if any(index < 0 for index in indices) or any(
+            left >= right for left, right in zip(indices, indices[1:])
+        ):
+            indices = default_indices
+
+        qubit_map = {qubit: cirq.LineQubit(index) for qubit, index in zip(qubits, indices)}
         self._program = self.program.transform_qubits(lambda q: qubit_map[q])
 
     def populate_idle_qubits(self) -> None:
